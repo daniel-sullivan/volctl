@@ -1,0 +1,594 @@
+#!/bin/sh
+# volctl — EBS-style block volumes on the NAS: ZFS zvols exported over NVMe/TCP (nvmet).
+#
+# Source of truth is ZFS: every volume is a zvol under $VOLROOT carrying volctl:* user
+# properties. nvmet (configfs) only mirrors that state and is rebuilt by `volctl reconcile`
+# at boot. One NVMe subsystem per volume, linked to the shared TCP port only while attached,
+# with exactly one allowed host NQN. Every state change is appended to $VOLROOT_MNT/events.log.
+#
+#   volctl create SIZE [--class scratch|persistent] [--lifecycle L] [--name TAG] [--environment ENV]
+#   volctl clone IMAGE@SNAP [--size SIZE] [--class ...] [--lifecycle L] [--name TAG]
+#   volctl attach VOL HOSTNQN       allow HOSTNQN and publish VOL on the port
+#   volctl detach VOL               unpublish (drops live connections), clear host
+#   volctl delete VOL [--force]     destroy (refuses an attached volume without --force)
+#   volctl snapshot VOL NAME        point-in-time snapshot (VOL@NAME)
+#   volctl image-create NAME FROM-VOL   promote a volume's contents to POOL/images/NAME@base
+#   volctl list [--json]            volumes with class, state, host, lifecycle, age, expiry
+#   volctl images                   golden images and their snapshots
+#   volctl show VOL                 every property, nvmet state
+#   volctl events [VOL]             lifecycle history
+#   volctl reap                     apply lifecycle policies (cron, every minute)
+#   volctl reconcile                rebuild nvmet from ZFS (boot)
+#   volctl retire VOL DEST          after a migration: mark this copy migrated (never served again)
+#   volctl adopt VOL                after a migration: take over a received copy (available)
+#   volctl send VOL SNAP [--from BASE] [--props] [--environment ENV]  stream VOL@SNAP to stdout
+#   volctl recv VOL [--environment ENV]   receive a migrated (not served) copy
+#   volctl snaps VOL                VOL's snapshot names, oldest first
+#   volctl unsnap VOL SNAP          destroy VOL@SNAP
+#
+# Per host: /etc/volctl.conf may set VOLCTL_POOL and VOLCTL_ADDR (both required), and
+# VOLCTL_POOLS for a host serving several pools (default: VOLCTL_POOL). VOLCTL_SELECT=<pool> in
+# the environment picks one of them for a command (the volctl-agent sets it per operation);
+# without it, reconcile and reap run for every pool and other commands use the first.
+# VOLCTL_ENCRYPTED_POOLS="pool=environment ..." opts pools into native encryption.
+# Migration between hosts (zfs send/recv) is driven by the volctl-csi migrator (PVC annotation volctl.yatabe.network/pool); volume ids and NQNs
+# stay the same, so Kubernetes PVs never change.
+#
+# Lifecycles: delete-on-detach (default for scratch) | persistent (default for persistent)
+#             | ttl:<N>[m|h|d]  (deleted once expired AND detached)
+# Volume ids: vol-xxxxxxxx.  Subsystem NQN: $NQN_PREFIX:<vol-id>, e.g. nqn.2026-12.network.yatabe:vol-1a2b3c4d.
+
+[ -r /etc/volctl.conf ] && . /etc/volctl.conf
+POOLS=${VOLCTL_POOLS:-${VOLCTL_POOL:-}}
+[ -n "$POOLS" ] || { echo "volctl: set VOLCTL_POOL (or VOLCTL_POOLS) in /etc/volctl.conf" >&2; exit 1; }
+if [ -n "${VOLCTL_SELECT:-}" ]; then
+	case " $POOLS " in *" $VOLCTL_SELECT "*) POOL=$VOLCTL_SELECT ;;
+		*) echo "volctl: pool '$VOLCTL_SELECT' is not served here (have: $POOLS)" >&2; exit 1 ;; esac
+else
+	POOL=${POOLS%% *}
+fi
+VOLROOT=$POOL/vols
+IMGROOT=$POOL/images
+VOLROOT_MNT=/$VOLROOT
+CONF_DIR=${VOLCTL_CONFIG_DIR:-/etc/volctl}
+NQN_PREFIX=nqn.2026-12.network.yatabe
+PORT_ID=1
+PORT_ADDR=${VOLCTL_ADDR:-}
+[ -n "$PORT_ADDR" ] || { echo "volctl: set VOLCTL_ADDR (NVMe/TCP listen address) in /etc/volctl.conf" >&2; exit 1; }
+PORT_SVC=4420
+NVMET=/sys/kernel/config/nvmet
+GRACE=600            # seconds a never-attached delete-on-detach volume may exist
+LOCK=/var/lock/volctl.lock
+P=volctl             # ZFS user-property namespace
+
+die() { echo "volctl: $*" >&2; exit 1; }
+now() { date +%s; }
+
+ENVIRONMENT=
+for entry in ${VOLCTL_ENCRYPTED_POOLS:-}; do
+	case "$entry" in
+		"$POOL="*)
+			[ -z "$ENVIRONMENT" ] || die "multiple encryption environments for $POOL"
+			ENVIRONMENT=${entry#*=}
+			case "$ENVIRONMENT" in ''|-*|*-|*--*|*[!a-z0-9-]*) die "invalid encryption environment for $POOL";; esac ;;
+	esac
+done
+
+event() { # vol action detail...
+	local v=$1 a=$2; shift 2
+	printf '%s\t%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$v" "$a" "$*" >> "$VOLROOT_MNT/events.log"
+	logger -t volctl "$v $a $*"
+}
+
+prop() { zfs get -H -o value "$P:$2" "$VOLROOT/$1" 2>/dev/null | sed 's/^-$//'; }
+setp() { # key=value ...; an empty value clears the property (zfs inherit -> "-")
+	local v=$1 kv; shift
+	for kv in "$@"; do
+		if [ -z "${kv#*=}" ]; then zfs inherit "$P:${kv%%=*}" "$VOLROOT/$v" || return 1
+		else zfs set "$P:$kv" "$VOLROOT/$v" || return 1; fi
+	done
+}
+
+exists() { zfs list -H -o name "$VOLROOT/$1" >/dev/null 2>&1; }
+need_vol() { case "$1" in vol-[0-9a-f]*) ;; *) die "bad volume id '$1'";; esac; exists "$1" || die "no such volume $1"; }
+nqn() { echo "$NQN_PREFIX:$1"; }
+
+zprop() { zfs get -H -o value "$1" "$2"; }
+
+require_environment() {
+	[ "$1" = "$ENVIRONMENT" ] || die "pool $POOL does not serve requested encryption environment '${1:-plaintext}'"
+}
+
+key_location() {
+	local path=$CONF_DIR/keys/$ENVIRONMENT.key mode size
+	[ -f "$path" ] && [ ! -L "$path" ] || die "missing encryption key file for $ENVIRONMENT"
+	mode=$(stat -c '%u:%a' "$path") || die "cannot stat encryption key file"
+	case "$mode" in 0:400|0:600) ;; *) die "encryption key file must be owned by root and mode 0400 or 0600";; esac
+	size=$(wc -c < "$path") || die "cannot read encryption key file"
+	[ "$size" -eq 32 ] || die "encryption key file must contain exactly 32 raw bytes"
+	printf 'file://%s\n' "$path"
+}
+
+volume_environment() {
+	local ds=$VOLROOT/$1 encryption mark
+	encryption=$(zprop encryption "$ds") || die "cannot read encryption for $ds"
+	mark=$(zprop "$P:environment" "$ds") || die "cannot read environment for $ds"
+	case "$encryption:$mark" in
+		off:-) ;; # legacy plaintext
+		off:*) die "plaintext dataset $ds has an encryption environment";;
+		*:-) die "encrypted dataset $ds has no volctl environment";;
+		*) printf '%s\n' "$mark";;
+	esac
+}
+
+check_volume_environment() {
+	local actual
+	actual=$(volume_environment "$1") || exit 1
+	require_environment "$actual"
+}
+
+unlock_dataset() { # dataset [verify|check]: the key is loaded on the encryption root
+	local ds=$1 root location ks current
+	root=$(zprop encryptionroot "$ds") || die "cannot find encryption root for $ds"
+	[ -n "$root" ] && [ "$root" != - ] || die "$ds is not encrypted"
+	[ "$(zprop keyformat "$root")" = raw ] || die "encryption root $root must use keyformat=raw"
+	location=$(key_location) || exit 1
+	ks=$(zprop keystatus "$root") || die "cannot read key status for $root"
+	case "$ks:${2:-}" in
+		available:check|unavailable:check|available:verify)
+			zfs load-key -n -L "$location" "$root" >/dev/null || die "wrong key for $root";;
+		available:*) ;;
+		unavailable:*) zfs load-key -L "$location" "$root" >/dev/null || die "cannot unlock $root";;
+		*) die "unexpected key status '$ks' for $root";;
+	esac
+	# Raw receives may have the source path or prompt. Only change keylocation on a root
+	# we manage, not one provisioned by the administrator for an encrypted parent.
+	if [ "$root" = "$ds" ] && [ "$ds" != "$VOLROOT" ]; then
+		current=$(zprop keylocation "$root") || die "cannot get key location for $root"
+		[ "$current" = "$location" ] || zfs set keylocation="$location" "$root" || die "cannot set key location for $root"
+	fi
+}
+
+unlock_parent() {
+	PARENT_ENCRYPTION=$(zprop encryption "$VOLROOT") || die "cannot read parent encryption"
+	if [ "$PARENT_ENCRYPTION" != off ]; then
+		[ -n "$ENVIRONMENT" ] || die "encrypted parent requires a configured environment"
+		unlock_dataset "$VOLROOT" verify
+		[ "$(zprop mounted "$VOLROOT")" = yes ] || zfs mount "$VOLROOT" || die "cannot mount $VOLROOT"
+	fi
+}
+
+allow_host() {
+	[ -z "$ENVIRONMENT" ] || grep -Fxq -- "$1" "$CONF_DIR/hosts/$ENVIRONMENT" ||
+		die "host NQN is not allowed in encryption environment $ENVIRONMENT"
+}
+
+newid() {
+	local id
+	while :; do
+		id=vol-$(head -c4 /dev/urandom | hexdump -e '4/1 "%02x"')
+		exists "$id" || { echo "$id"; return; }
+	done
+}
+
+ttl_secs() { # 30m / 12h / 7d / 3600
+	local n=${1%[mhd]}
+	case "$1" in *m) echo $((n*60));; *h) echo $((n*3600));; *d) echo $((n*86400));; *) echo "$n";; esac
+}
+
+init_root() {
+	zfs list -H "$VOLROOT" >/dev/null 2>&1 || zfs create -o mountpoint="$VOLROOT_MNT" "$VOLROOT" || die "cannot create $VOLROOT"
+	unlock_parent
+	zfs list -H "$IMGROOT" >/dev/null 2>&1 || zfs create -o mountpoint=none "$IMGROOT" || die "cannot create $IMGROOT"
+	touch "$VOLROOT_MNT/events.log"
+}
+
+# ---- nvmet --------------------------------------------------------------------------
+nvmet_up() {
+	[ -d /sys/module/nvmet_tcp ] || modprobe nvmet-tcp || die "nvmet-tcp not available"
+	mount | grep -q ' /sys/kernel/config ' || mount -t configfs none /sys/kernel/config || die "configfs"
+	local p=$NVMET/ports/$PORT_ID
+	if [ ! -d $p ]; then
+		mkdir $p && echo tcp > $p/addr_trtype && echo ipv4 > $p/addr_adrfam &&
+		echo "$PORT_ADDR" > $p/addr_traddr && echo $PORT_SVC > $p/addr_trsvcid || die "cannot create port"
+	fi
+}
+
+nvmet_publish() { # vol host — idempotent
+	local v=$1 h=$2 s=$NVMET/subsystems/$(nqn "$1") dev=/dev/zvol/$VOLROOT/$1 i
+	check_volume_environment "$v"
+	allow_host "$h"
+	[ -z "$ENVIRONMENT" ] || activate_volume "$v"
+	nvmet_up
+	# whole seconds: busybox sleep takes no fractions. udev occasionally drops a new
+	# zvol's add event, leaving no /dev/zvol link: re-run the zvol events after a few seconds.
+	for i in $(seq 20); do
+		[ -e "$dev" ] && break
+		[ "$i" = 4 ] && command -v udevadm >/dev/null && { udevadm trigger --action=add --subsystem-match=block --sysname-match='zd*'; udevadm settle -t 10; }
+		sleep 1
+	done
+	[ -e "$dev" ] || die "$dev did not appear"
+	[ -d "$s" ] || { mkdir "$s" && echo 0 > "$s/attr_allow_any_host"; } || return 1
+	[ -d "$s/namespaces/1" ] || mkdir "$s/namespaces/1" || return 1
+	if [ "$(cat "$s/namespaces/1/enable")" != 1 ]; then
+		echo -n "$dev" > "$s/namespaces/1/device_path" && echo 1 > "$s/namespaces/1/enable" || return 1
+	fi
+	[ -d "$NVMET/hosts/$h" ] || mkdir "$NVMET/hosts/$h" || return 1
+	[ -L "$s/allowed_hosts/$h" ] || ln -s "$NVMET/hosts/$h" "$s/allowed_hosts/" || return 1
+	[ -L "$NVMET/ports/$PORT_ID/subsystems/$(nqn "$v")" ] || ln -s "$s" "$NVMET/ports/$PORT_ID/subsystems/" || return 1
+}
+
+nvmet_unpublish() { # vol — idempotent; unlinking from the port tears down live controllers
+	local v=$1 s=$NVMET/subsystems/$(nqn "$1") h
+	[ -d "$s" ] || return 0
+	rm -f "$NVMET/ports/$PORT_ID/subsystems/$(nqn "$v")"
+	for h in "$s"/allowed_hosts/*; do [ -L "$h" ] && rm -f "$h"; done
+	[ -d "$s/namespaces/1" ] && { echo 0 > "$s/namespaces/1/enable"; rmdir "$s/namespaces/1"; }
+	rmdir "$s"
+	# drop host entries no subsystem references any more
+	for h in "$NVMET"/hosts/*; do
+		[ -d "$h" ] || continue
+		ls "$NVMET"/subsystems/*/allowed_hosts/"${h##*/}" >/dev/null 2>&1 || rmdir "$h" 2>/dev/null
+	done
+}
+
+published() { [ -L "$NVMET/ports/$PORT_ID/subsystems/$(nqn "$1")" ]; }
+
+# ---- commands -----------------------------------------------------------------------
+parse_opts() { # sets CLASS LIFECYCLE NAME SIZE FORCE JSON
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--class) CLASS=$2; shift;;
+			--lifecycle) LIFECYCLE=$2; shift;;
+			--name) NAME=$2; shift;;
+			--environment) [ $# -ge 2 ] && [ -n "$2" ] || die "missing encryption environment"; REQUEST_ENV=$2; shift;;
+			--size) SIZE=$2; shift;;
+			--force) FORCE=1;;
+			--json) JSON=1;;
+			*) die "unknown option $1";;
+		esac; shift
+	done
+	case "${CLASS:=scratch}" in scratch|persistent) ;; *) die "class must be scratch or persistent";; esac
+	if [ -z "$LIFECYCLE" ]; then
+		[ "$CLASS" = scratch ] && LIFECYCLE=delete-on-detach || LIFECYCLE=persistent
+	fi
+	case "$LIFECYCLE" in delete-on-detach|persistent|ttl:[0-9]*) ;; *) die "bad lifecycle $LIFECYCLE";; esac
+}
+
+class_zfs_opts() { # scratch: crash-unsafe but fast; persistent: flushes honoured
+	[ "$CLASS" = scratch ] && echo "-o sync=disabled" || echo "-o sync=standard"
+}
+
+stamp_new() { # vol origin
+	local v=$1 t; t=$(now)
+	setp "$v" class="$CLASS" lifecycle="$LIFECYCLE" name="${NAME:-}" created="$t" origin="$2" state=available host= attached= || return 1
+	case "$LIFECYCLE" in ttl:*) setp "$v" expires=$((t + $(ttl_secs "${LIFECYCLE#ttl:}")));; esac
+}
+
+cmd_create() {
+	SIZE=$1; shift 2>/dev/null; [ -n "$SIZE" ] || die "usage: create SIZE [opts]"
+	local REQUEST_ENV= v location
+	parse_opts "$@"; require_environment "$REQUEST_ENV"; init_root
+	v=$(newid)
+	if [ -n "$ENVIRONMENT" ]; then
+		set -- -o "$P:environment=$ENVIRONMENT"
+		if [ "$PARENT_ENCRYPTION" = off ]; then
+			location=$(key_location) || exit 1
+			set -- "$@" -o encryption=on -o keyformat=raw -o keylocation="$location"
+		fi
+	else
+		set --
+	fi
+	zfs create -s -V "$SIZE" -o volblocksize=16k -o compression=lz4 $(class_zfs_opts) "$@" "$VOLROOT/$v" || die "zfs create failed"
+	stamp_new "$v" "new" || { zfs destroy "$VOLROOT/$v"; die "cannot set properties"; }
+	event "$v" create "size=$SIZE class=$CLASS lifecycle=$LIFECYCLE name=${NAME:-}"
+	echo "$v"
+}
+
+cmd_clone() {
+	local src=$1 REQUEST_ENV= encryption; shift 2>/dev/null
+	case "$src" in *@*) ;; *) die "usage: clone IMAGE@SNAP [opts]";; esac
+	parse_opts "$@"; require_environment ""; [ -z "$REQUEST_ENV" ] || die "encrypted clones are not supported"
+	init_root
+	zfs list -H -t snapshot "$IMGROOT/$src" >/dev/null 2>&1 || die "no such image snapshot $IMGROOT/$src"
+	encryption=$(zprop encryption "$IMGROOT/${src%@*}") || die "cannot inspect image encryption"
+	[ "$encryption" = off ] || die "encrypted image clones are not supported"
+	local v; v=$(newid)
+	zfs clone $(class_zfs_opts) "$IMGROOT/$src" "$VOLROOT/$v" || die "zfs clone failed"
+	[ -n "$SIZE" ] && { zfs set volsize="$SIZE" "$VOLROOT/$v" || { zfs destroy "$VOLROOT/$v"; die "resize failed"; }; }
+	stamp_new "$v" "$src" || { zfs destroy "$VOLROOT/$v"; die "cannot set properties"; }
+	event "$v" clone "from=$src class=$CLASS lifecycle=$LIFECYCLE name=${NAME:-}"
+	echo "$v"
+}
+
+cmd_attach() {
+	local v=$1 h=$2; need_vol "$v"; [ -n "$h" ] || die "usage: attach VOL HOSTNQN"
+	case "$h" in nqn.*) ;; *) die "host must be an NQN";; esac
+	[ "$(prop "$v" state)" = migrated ] && die "$v was migrated to $(prop "$v" migrated-to); not served here"
+	local cur; cur=$(prop "$v" host)
+	[ -n "$cur" ] && [ "$cur" != "$h" ] && die "$v is attached to $cur; detach first"
+	nvmet_publish "$v" "$h" || { nvmet_unpublish "$v"; die "nvmet publish failed"; }
+	setp "$v" state=in-use host="$h" attached="$(now)"
+	event "$v" attach "host=$h"
+	echo "$(nqn "$v")"
+}
+
+cmd_detach() {
+	local v=$1; need_vol "$v"
+	nvmet_unpublish "$v"
+	local h; h=$(prop "$v" host)
+	setp "$v" state=available host= attached= detached="$(now)"
+	event "$v" detach "host=$h"
+}
+
+cmd_delete() {
+	local v=$1; shift 2>/dev/null; parse_opts "$@"; need_vol "$v"
+	if [ -n "$(prop "$v" host)" ] || published "$v"; then
+		[ -n "$FORCE" ] || die "$v is attached; detach first or use --force"
+		nvmet_unpublish "$v"
+	fi
+	zfs destroy -r "$VOLROOT/$v" || die "zfs destroy failed (dependent clones?)"
+	event "$v" delete "${FORCE:+forced}"
+}
+
+cmd_snapshot() {
+	local v=$1 n=$2; need_vol "$v"; [ -n "$n" ] || die "usage: snapshot VOL NAME"
+	zfs snapshot "$VOLROOT/$v@$n" || die "snapshot failed"
+	event "$v" snapshot "$n"
+}
+
+cmd_image_create() { # NAME FROM-VOL: full copy via send|recv, so the image never depends on (or pins) the volume
+	local n=$1 v=$2; need_vol "$v"; [ -n "$n" ] || die "usage: image-create NAME FROM-VOL"
+	require_environment ""
+	check_volume_environment "$v"
+	if zfs list -H "$IMGROOT" >/dev/null 2>&1; then
+		[ "$(zprop encryption "$IMGROOT")" = off ] || die "encrypted image roots are not supported"
+	else
+		[ "$(zprop encryption "$POOL")" = off ] || die "encrypted image roots are not supported"
+	fi
+	init_root
+	zfs list -H "$IMGROOT/$n" >/dev/null 2>&1 && die "image $n exists"
+	local tmp=img-$(now)
+	zfs snapshot "$VOLROOT/$v@$tmp" || die snapshot
+	zfs send "$VOLROOT/$v@$tmp" | zfs recv -o readonly=on "$IMGROOT/$n" || { zfs destroy "$VOLROOT/$v@$tmp"; die "send/recv failed"; }
+	zfs destroy "$VOLROOT/$v@$tmp"; zfs destroy "$IMGROOT/$n@$tmp" 2>/dev/null
+	zfs snapshot "$IMGROOT/$n@base"
+	event "$v" image-create "image=$n@base"
+	echo "$n@base"
+}
+
+age() { # seconds -> 5s/12m/3h/4d
+	local s=$1
+	if [ "$s" -lt 120 ]; then echo "${s}s"; elif [ "$s" -lt 7200 ]; then echo "$((s/60))m"
+	elif [ "$s" -lt 172800 ]; then echo "$((s/3600))h"; else echo "$((s/86400))d"; fi
+}
+
+# state as shown: in-use | available | orphaned (never/no longer attached delete-on-detach) | expired
+vol_rows() { # vol|size|used|class|state|host|lifecycle|created|expires|name|origin|environment
+	local t; t=$(now)
+	zfs list -H -p -t volume -r -d 1 -o name,volsize,used,$P:class,$P:state,$P:host,$P:lifecycle,$P:created,$P:expires,$P:name,$P:origin,$P:environment "$VOLROOT" 2>/dev/null | tr '\t' '|' |
+	while IFS='|' read -r name size used class state host lc created expires tag origin env; do
+		v=${name##*/}
+		[ "$state" = in-use ] && ! published "$v" && state=in-use?
+		if [ "$state" = available ]; then
+			# delete-on-detach: orphaned once detached, or never attached past the grace period
+			if [ "$lc" = delete-on-detach ]; then
+				{ [ -n "$(prop "$v" detached)" ] || [ $((t - created)) -ge $GRACE ]; } && state=orphaned
+			fi
+			[ "$expires" != - ] && [ "$expires" -le "$t" ] && state=expired
+		fi
+		printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$v" "$size" "$used" "$class" "$state" "$host" "$lc" "$created" "$expires" "$tag" "$origin" "$env"
+	done
+}
+
+# a numeric property for JSON: null when unset (a received migration copy has no volctl:created)
+jnum() { case $1 in ''|*[!0-9]*) echo null;; *) echo "$1";; esac; }
+
+hsize() { awk -v b="$1" 'BEGIN{split("B K M G T",u," "); i=1; while(b>=1024&&i<5){b/=1024;i++} printf (b<10&&i>1)?"%.1f%s":"%.0f%s", b, u[i]}'; }
+
+cmd_list() {
+	parse_opts "$@"; local t; t=$(now)
+	if [ -n "$JSON" ]; then
+		echo "["; local first=1
+		vol_rows | while IFS='|' read -r v size used class state host lc created expires tag origin env; do
+			[ -n "$first" ] || echo ","; first=
+			printf '  {"id":"%s","size":%s,"used":%s,"class":"%s","state":"%s","host":"%s","lifecycle":"%s","created":%s,"expires":%s,"name":"%s","origin":"%s","nqn":"%s"' \
+				"$v" "$size" "$used" "$class" "$state" "${host#-}" "$lc" "$(jnum "$created")" "$(jnum "$expires")" "${tag#-}" "$origin" "$(nqn "$v")"
+			case "$env" in ''|-|*[!a-z0-9-]*) ;; *) printf ',"environment":"%s"' "$env";; esac
+			printf '}'
+		done; echo; echo "]"; return
+	fi
+	printf '%-13s %-10s %6s %6s %-10s %-34s %-17s %5s %s\n' VOLUME CLASS SIZE USED STATE HOST LIFECYCLE AGE "EXPIRES/NAME"
+	vol_rows | while IFS='|' read -r v size used class state host lc created expires tag origin env; do
+		ex=-; [ "$expires" != - ] && { d=$((expires - t)); [ $d -gt 0 ] && ex="in $(age $d)" || ex="expired"; }
+		[ "$tag" != - ] && [ -n "$tag" ] && ex="$ex $tag"
+		printf '%-13s %-10s %6s %6s %-10s %-34s %-17s %5s %s\n' "$v" "$class" "$(hsize "$size")" "$(hsize "$used")" "$state" \
+			"$(echo "${host#-}" | sed 's/^nqn\.2014-08\.org\.nvmexpress:uuid:/uuid:/' | cut -c1-34)" "$lc" "$(case $created in ''|*[!0-9]*) echo -;; *) age $((t - created));; esac)" "$ex"
+	done
+}
+
+cmd_images() {
+	printf '%-40s %8s %8s  %s\n' IMAGE@SNAPSHOT USED REFER CREATED
+	zfs list -H -p -t snapshot -r -o name,used,refer,creation "$IMGROOT" 2>/dev/null |
+	while IFS='	' read -r n u r c; do
+		printf '%-40s %8s %8s  %s\n' "${n#$IMGROOT/}" "$(hsize "$u")" "$(hsize "$r")" "$(date -d @"$c" '+%Y-%m-%d %H:%M')"
+	done
+}
+
+cmd_show() {
+	local v=$1; need_vol "$v"
+	zfs get -H -o property,value all "$VOLROOT/$v" | grep -E "^($P:|encryption|keyformat|keylocation|keystatus|volsize|used|referenced|volblocksize|sync|compressratio|origin|creation)"
+	echo "nqn	$(nqn "$v")"
+	echo "published	$(published "$v" && echo yes || echo no)"
+}
+
+cmd_events() {
+	[ -f "$VOLROOT_MNT/events.log" ] || return 0
+	if [ -n "$1" ]; then grep -F "	$1	" "$VOLROOT_MNT/events.log"; else tail -n 50 "$VOLROOT_MNT/events.log"; fi
+}
+
+cmd_reap() {
+	local t; t=$(now)
+	vol_rows | while IFS='|' read -r v size used class state host lc created expires tag origin env; do
+		case "$state" in
+			orphaned)
+				# never-attached volumes get a grace period after creation
+				[ -z "$(prop "$v" detached)" ] && [ $((t - created)) -lt $GRACE ] && continue
+				zfs destroy -r "$VOLROOT/$v" && event "$v" reap "delete-on-detach" ;;
+			expired)
+				zfs destroy -r "$VOLROOT/$v" && event "$v" reap "ttl expired" ;;
+		esac
+	done
+}
+
+cmd_retire() { # VOL DEST: this copy was migrated to DEST; keep it (rollback) but never serve it
+	local v=$1 d=$2; need_vol "$v"; [ -n "$d" ] || die "usage: retire VOL DEST"
+	{ [ -n "$(prop "$v" host)" ] || published "$v"; } && die "$v is attached; detach first"
+	setp "$v" state=migrated migrated-to="$d" migrated="$(now)" || die "cannot set properties"
+	event "$v" retire "to=$d"
+}
+
+cmd_adopt() { # VOL: a copy received from another host becomes the live volume here
+	local v=$1; need_vol "$v"
+	published "$v" && die "$v is published here already"
+	check_volume_environment "$v"
+	[ -z "$ENVIRONMENT" ] || activate_volume "$v" verify
+	setp "$v" state=available host= attached= migrated-to= migrated= adopted="$(now)" || die "cannot set properties"
+	event "$v" adopt ""
+}
+
+cmd_send() { # VOL SNAP [--from BASE] [--props] [--environment ENV]
+	local v=$1 s=$2 from= props= raw= requested=; need_vol "$v"; [ -n "$s" ] || die "usage: send VOL SNAP [--from BASE] [--props] [--environment ENV]"
+	shift 2
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--from) [ $# -ge 2 ] && [ -n "$2" ] || die "missing base snapshot"; from=$2; shift;;
+			--props) props=-p;;
+			--environment) [ $# -ge 2 ] && [ -n "$2" ] || die "missing encryption environment"; requested=$2; shift;;
+			*) die "unknown option $1";;
+		esac; shift
+	done
+	require_environment "$requested"
+	check_volume_environment "$v"
+	[ -z "$ENVIRONMENT" ] || raw=-w
+	exec zfs send -Lc $raw $props ${from:+-i "@$from"} "$VOLROOT/$v@$s"
+}
+
+cmd_recv() { # VOL < stream: a copy that is never served until `adopt`
+	local v=$1 requested= ds=$VOLROOT/$1 existing=
+	case "$v" in vol-[0-9a-f]*) ;; *) die "bad volume id '$v'";; esac
+	shift
+	if [ "$#" -ne 0 ]; then
+		[ "$#" -eq 2 ] && [ "$1" = --environment ] && [ -n "$2" ] || die "usage: recv VOL [--environment ENV]"
+		requested=$2
+	fi
+	require_environment "$requested"
+	[ -z "$ENVIRONMENT" ] || key_location >/dev/null || exit 1
+	init_root
+	if exists "$v"; then
+		existing=1
+		[ "$(prop "$v" state)" = migrated ] || die "$v exists here and is not a migrated copy"
+		check_volume_environment "$v"
+	fi
+	if [ -n "$ENVIRONMENT" ]; then
+		# Never expose a device during receive. Unlock/verify the raw wrapping key before
+		# reporting success; adoption/attach make the local zvol device available later.
+		zfs recv -F -u -o "$P:state=migrated" -o "$P:environment=$ENVIRONMENT" -o volmode=none "$ds" || die "zfs raw recv failed"
+		check_volume_environment "$v"
+		[ -n "$existing" ] || [ "$(zprop encryptionroot "$ds")" = "$ds" ] || die "$ds was not received as a raw encrypted root"
+		unlock_dataset "$ds" check
+	else
+		zfs recv -F -u -o "$P:state=migrated" "$ds" || die "zfs recv failed"
+		check_volume_environment "$v"
+	fi
+	event "$v" recv "$(zfs list -H -t snapshot -o name -s createtxg "$VOLROOT/$v" | tail -1 | sed 's/.*@//')"
+}
+
+cmd_check_received() { # VOL ENV: before fencing the workload or retiring the source
+	local v=$1; need_vol "$v"; require_environment "$2"
+	[ -n "$ENVIRONMENT" ] && [ "$(prop "$v" state)" = migrated ] || die "$v is not an encrypted migration copy"
+	check_volume_environment "$v"
+	unlock_dataset "$VOLROOT/$v" check
+}
+
+cmd_check_environment() {
+	require_environment "$1"
+	[ -n "$ENVIRONMENT" ] || die "no encryption environment configured"
+	key_location >/dev/null || exit 1
+}
+
+activate_volume() {
+	local ds=$VOLROOT/$1 mode
+	unlock_parent
+	unlock_dataset "$ds" "${2:-}"
+	mode=$(zprop volmode "$ds") || die "cannot get volmode for $ds"
+	# On Linux, load-key alone does not recreate zvol minors after a locked import.
+	# Re-enable a hidden or missing device only after loading the key.
+	if [ "$mode" = none ] || [ ! -b "/dev/zvol/$ds" ]; then
+		zfs set volmode=none "$ds" && zfs set volmode=full "$ds" || die "cannot activate $ds"
+	fi
+}
+
+cmd_snaps() { local v=$1; need_vol "$v"; zfs list -H -t snapshot -o name -s createtxg "$VOLROOT/$v" | sed 's/.*@//'; }
+
+cmd_unsnap() {
+	local v=$1 s=$2; need_vol "$v"; [ -n "$s" ] || die "usage: unsnap VOL SNAP"
+	zfs destroy "$VOLROOT/$v@$s" || die "destroy failed"
+}
+
+held_anywhere() { # VOL: attached in any of this host's pools (subsystems are per host, not per pool)
+	local p h
+	for p in $POOLS; do
+		h=$(zfs get -H -o value "$P:host" "$p/vols/$1" 2>/dev/null)
+		[ -n "$h" ] && [ "$h" != - ] && return 0
+	done
+	return 1
+}
+
+cmd_reconcile() {
+	nvmet_up
+	local failed=0
+	vol_rows | (
+	while IFS='|' read -r v size used class state host lc created expires tag origin env; do
+		case "$state" in
+			in-use|in-use\?)
+				if [ -n "${host#-}" ]; then
+					if (nvmet_publish "$v" "$host"); then event "$v" reconcile "republished host=$host"
+					else failed=1; fi
+				fi ;;
+		esac
+	done
+	[ "$failed" = 0 ]
+	) || failed=1
+	# subsystems with our prefix whose zvol is gone or not attached
+	for s in "$NVMET"/subsystems/"$NQN_PREFIX":vol-*; do
+		[ -d "$s" ] || continue
+		v=${s##*:}
+		held_anywhere "$v" || { nvmet_unpublish "$v"; event "$v" reconcile "removed stale subsystem"; }
+	done
+	[ "$failed" = 0 ]
+}
+
+# ---- main ---------------------------------------------------------------------------
+cmd=$1; shift 2>/dev/null
+# host-wide maintenance with no pool chosen: once per pool (each run takes the lock itself)
+case "$cmd" in reconcile|reap)
+	if [ -z "${VOLCTL_SELECT:-}" ] && [ "$POOLS" != "${POOLS%% *}" ]; then
+		rc=0
+		for p in $POOLS; do VOLCTL_SELECT=$p "$0" "$cmd" "$@" || rc=1; done
+		exit $rc
+	fi ;;
+esac
+case "$cmd" in
+	list|images|show|events|send|snaps|check-environment) ;;   # read-only: no lock
+	create|clone|attach|detach|delete|snapshot|image-create|reap|reconcile|retire|adopt|recv|unsnap|check-received)
+		exec 9>"$LOCK"; flock -w 30 9 || die "another volctl is running" ;;
+	""|-h|--help|help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
+	*) die "unknown command '$cmd' (try volctl help)" ;;
+esac
+case "$cmd" in
+	image-create) cmd_image_create "$@" ;;
+	check-environment) cmd_check_environment "$@" ;;
+	check-received) cmd_check_received "$@" ;;
+	*) "cmd_$cmd" "$@" ;;
+esac

@@ -1,0 +1,265 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+
+	csi "github.com/container-storage-interface/spec/lib/go/csi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+const (
+	mib         = int64(1) << 20
+	defaultSize = int64(1) << 30
+	// stateMigrated marks a copy left behind on the source pool by a migration (rollback only):
+	// never served, deleted together with the volume.
+	stateMigrated = "migrated"
+)
+
+// controller spreads volumes over several volctl backends (one per ZFS pool). A volume id is
+// unique across them and its live copy may move between them (the migrator), so PVs carry
+// only the id: every call locates the volume afresh, and the node is told where to connect.
+type controller struct {
+	csi.UnimplementedControllerServer
+	backends    map[string]*volctl
+	order       []string // backend names, stable iteration order
+	defaultPool string
+	mu          sync.Mutex // volctl locks per host; this keeps create-if-absent atomic across hosts
+	// fenced reports a volume the migrator is moving: attaching it must wait
+	fenced func(volID string) (bool, string)
+}
+
+type located struct {
+	b *volctl
+	v vol
+}
+
+// scan lists every backend. Unreachable backends are reported in down; callers decide whether
+// a missing answer from them matters.
+func (c *controller) scan() (live, migrated []located, down []string) {
+	for _, n := range c.order {
+		b := c.backends[n]
+		vs, err := b.list()
+		if err != nil {
+			down = append(down, fmt.Sprintf("%s (%v)", n, err))
+			continue
+		}
+		for _, v := range vs {
+			if v.State == stateMigrated {
+				migrated = append(migrated, located{b, v})
+			} else {
+				live = append(live, located{b, v})
+			}
+		}
+	}
+	return
+}
+
+// locate finds the live copy of a volume by predicate. nil with no error means it exists on
+// no backend (all reachable). Two live copies is a failed migration hand-over: refuse to guess.
+func (c *controller) locate(pred func(vol) bool) (*located, []located, error) {
+	live, migrated, down := c.scan()
+	var found []located
+	for _, l := range live {
+		if pred(l.v) {
+			found = append(found, l)
+		}
+	}
+	var old []located
+	for _, l := range migrated {
+		if pred(l.v) {
+			old = append(old, l)
+		}
+	}
+	switch {
+	case len(found) > 1:
+		return nil, old, status.Errorf(codes.FailedPrecondition, "%s is live on both %s and %s; finish or roll back its migration",
+			found[0].v.ID, found[0].b.name, found[1].b.name)
+	case len(found) == 1:
+		return &found[0], old, nil
+	case len(down) > 0:
+		return nil, old, status.Errorf(codes.Unavailable, "volume not found on reachable backends; unreachable: %s", strings.Join(down, ", "))
+	}
+	return nil, old, nil
+}
+
+func validID(id string) bool { return strings.HasPrefix(id, "vol-") && argOK.MatchString(id) }
+
+func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
+	name := req.GetName()
+	if name == "" || !argOK.MatchString(name) {
+		return nil, status.Errorf(codes.InvalidArgument, "bad volume name %q", name)
+	}
+	if msg := checkCaps(req.GetVolumeCapabilities()); msg != "" {
+		return nil, status.Error(codes.InvalidArgument, msg)
+	}
+	if req.GetVolumeContentSource() != nil {
+		return nil, status.Error(codes.InvalidArgument, "volume content sources (clones/snapshots) are not supported")
+	}
+	size := req.GetCapacityRange().GetRequiredBytes()
+	if size <= 0 {
+		size = defaultSize
+	}
+	size = (size + mib - 1) / mib * mib // zvol volsize must be a multiple of volblocksize (16k)
+	if lim := req.GetCapacityRange().GetLimitBytes(); lim > 0 && size > lim {
+		return nil, status.Errorf(codes.OutOfRange, "rounded size %d exceeds limit %d", size, lim)
+	}
+	class := req.GetParameters()["class"]
+	if class == "" {
+		class = "persistent"
+	}
+	if class != "persistent" && class != "scratch" {
+		return nil, status.Errorf(codes.InvalidArgument, "class must be persistent or scratch, not %q", class)
+	}
+	pool := req.GetParameters()["pool"]
+	if pool == "" {
+		pool = c.defaultPool
+	}
+	b := c.backends[pool]
+	if b == nil {
+		return nil, status.Errorf(codes.InvalidArgument, "unknown pool %q (have %s)", pool, strings.Join(c.order, ", "))
+	}
+	environment := req.GetParameters()["environment"]
+	if environment != "" && !environmentOK.MatchString(environment) {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid encryption environment %q", environment)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Idempotency: a retried CreateVolume finds the volume made by an earlier attempt. That copy
+	// can only be on the requested pool (a volume still being created has no PV to migrate), so
+	// only that pool must be readable: an unreadable other pool must not stop provisioning.
+	vs, err := b.list()
+	if err != nil {
+		return nil, status.Errorf(codes.Unavailable, "pool %s: %v", pool, err)
+	}
+	var existing *located
+	for _, v := range vs {
+		if v.Name == name && v.State != stateMigrated {
+			existing = &located{b, v}
+		}
+	}
+	if existing != nil {
+		if existing.v.Environment != environment {
+			return nil, status.Errorf(codes.AlreadyExists, "%s exists in a different encryption environment", name)
+		}
+		if existing.v.Size < size {
+			return nil, status.Errorf(codes.AlreadyExists, "%s exists as %s with size %d < %d", name, existing.v.ID, existing.v.Size, size)
+		}
+		return &csi.CreateVolumeResponse{Volume: &csi.Volume{VolumeId: existing.v.ID, CapacityBytes: existing.v.Size}}, nil
+	}
+	// persistent lifecycle for both classes: Kubernetes decides when a volume is deleted
+	args := environmentArgs([]string{"create", strconv.FormatInt(size, 10), "--class", class, "--lifecycle", "persistent", "--name", name}, environment)
+	id, err := b.run(args...)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if !validID(id) {
+		return nil, status.Errorf(codes.Internal, "unexpected volctl create output %q", id)
+	}
+	return &csi.CreateVolumeResponse{Volume: &csi.Volume{VolumeId: id, CapacityBytes: size}}, nil
+}
+
+func (c *controller) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
+	id := req.GetVolumeId()
+	if !validID(id) {
+		return &csi.DeleteVolumeResponse{}, nil // not ours / never existed
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	l, old, err := c.locate(func(v vol) bool { return v.ID == id })
+	if err != nil {
+		return nil, err
+	}
+	if l != nil {
+		if l.v.Host != "" {
+			return nil, status.Errorf(codes.FailedPrecondition, "%s is still attached to %s", id, l.v.Host)
+		}
+		if _, err := l.b.run("delete", id); err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+	}
+	for _, o := range old { // rollback copies left by migrations go with the volume
+		if _, err := o.b.run("delete", id); err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+	}
+	return &csi.DeleteVolumeResponse{}, nil
+}
+
+func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.ControllerPublishVolumeRequest) (*csi.ControllerPublishVolumeResponse, error) {
+	id, node := req.GetVolumeId(), req.GetNodeId()
+	if !validID(id) || !strings.HasPrefix(node, "nqn.") || !argOK.MatchString(node) {
+		return nil, status.Errorf(codes.InvalidArgument, "bad volume %q or node %q", id, node)
+	}
+	if msg := checkCaps([]*csi.VolumeCapability{req.GetVolumeCapability()}); msg != "" {
+		return nil, status.Error(codes.InvalidArgument, msg)
+	}
+	if c.fenced != nil {
+		if f, why := c.fenced(id); f {
+			return nil, status.Errorf(codes.Unavailable, "%s: %s; attach waits until the move finishes", id, why)
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	l, _, err := c.locate(func(v vol) bool { return v.ID == id })
+	if err != nil {
+		return nil, err
+	}
+	if l == nil {
+		return nil, status.Errorf(codes.NotFound, "no volume %s", id)
+	}
+	if l.v.Host != "" && l.v.Host != node {
+		return nil, status.Errorf(codes.FailedPrecondition, "%s is attached to %s", id, l.v.Host)
+	}
+	nqn, err := l.b.run("attach", id, node)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return &csi.ControllerPublishVolumeResponse{PublishContext: map[string]string{
+		"nqn": nqn, "traddr": l.b.target, "pool": l.b.name}}, nil
+}
+
+func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.ControllerUnpublishVolumeRequest) (*csi.ControllerUnpublishVolumeResponse, error) {
+	id, node := req.GetVolumeId(), req.GetNodeId()
+	if !validID(id) {
+		return &csi.ControllerUnpublishVolumeResponse{}, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	l, _, err := c.locate(func(v vol) bool { return v.ID == id })
+	if err != nil {
+		return nil, err
+	}
+	if l == nil || l.v.Host == "" || (node != "" && l.v.Host != node) {
+		return &csi.ControllerUnpublishVolumeResponse{}, nil
+	}
+	if _, err := l.b.run("detach", id); err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return &csi.ControllerUnpublishVolumeResponse{}, nil
+}
+
+func (c *controller) ValidateVolumeCapabilities(ctx context.Context, req *csi.ValidateVolumeCapabilitiesRequest) (*csi.ValidateVolumeCapabilitiesResponse, error) {
+	if msg := checkCaps(req.GetVolumeCapabilities()); msg != "" {
+		return &csi.ValidateVolumeCapabilitiesResponse{Message: msg}, nil
+	}
+	return &csi.ValidateVolumeCapabilitiesResponse{Confirmed: &csi.ValidateVolumeCapabilitiesResponse_Confirmed{
+		VolumeCapabilities: req.GetVolumeCapabilities()}}, nil
+}
+
+func (c *controller) ControllerGetCapabilities(context.Context, *csi.ControllerGetCapabilitiesRequest) (*csi.ControllerGetCapabilitiesResponse, error) {
+	var caps []*csi.ControllerServiceCapability
+	for _, t := range []csi.ControllerServiceCapability_RPC_Type{
+		csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME,
+		csi.ControllerServiceCapability_RPC_PUBLISH_UNPUBLISH_VOLUME,
+	} {
+		caps = append(caps, &csi.ControllerServiceCapability{Type: &csi.ControllerServiceCapability_Rpc{
+			Rpc: &csi.ControllerServiceCapability_RPC{Type: t}}})
+	}
+	return &csi.ControllerGetCapabilitiesResponse{Capabilities: caps}, nil
+}

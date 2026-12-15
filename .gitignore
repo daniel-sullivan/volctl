@@ -1,0 +1,10 @@
+csi/csi
+/volctl-csi
+*.test
+*.out
+.env
+*.kubeconfig
+kubeconfig*
+.idea/
+.vscode/
+.worktrees/

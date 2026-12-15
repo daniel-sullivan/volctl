@@ -1,0 +1,138 @@
+# volctl
+
+EBS-style block volumes: ZFS zvols exported over NVMe/TCP (Linux nvmet), one subsystem per
+volume, one allowed host. ZFS user properties (`volctl:*`) are the source of truth.
+
+Runs on every host that offers a ZFS pool to the cluster (volctl-csi selects the backend per
+StorageClass). Each host sets, in `/etc/volctl.conf`, `VOLCTL_POOL` (or `VOLCTL_POOLS`) and
+`VOLCTL_ADDR`, the address its NVMe/TCP port (4420) listens on. Volumes live in `POOL/vols`.
+
+Install on a systemd host: `host/install.sh SSH-TARGET POOL ADDR`;
+nvmet-tcp loaded at boot; `volctl reconcile` at boot and `volctl reap` every minute
+(systemd units here; cron and an init script elsewhere). Label the host's node
+`yatabe.network/volctl-agent=true` (k3s `node-label`).
+
+The cluster never uses SSH. The CSI controller (`--backends pool=node@ip,...`) asks for volctl
+work by creating `VolctlOperation` objects; the volctl-agent DaemonSet on each pool's node runs
+them against the host's `/usr/sbin/volctl` and writes the result to the object's status. RBAC and
+an admission policy let each agent answer only its own node's operations. The controller asks
+every pool where a volume lives and gives the node that pool's NVMe/TCP address. StorageClasses
+pick a pool with `parameters.pool` (default `--default-pool`).
+
+Moving a volume to another pool: `kubectl annotate pvc NAME volctl.yatabe.network/pool=POOL`.
+The migrator (in the controller) pre-copies while the workload runs (zfs send streamed agent to
+agent), holds new pods for the PVC with a scheduling gate, deletes the running ones, sends the
+final incremental, hands over and releases the pods: about 40 s of downtime. Volume id, NQN and
+PV stay the same; replica counts are never touched. Progress is in the PVC's
+`volctl.yatabe.network/*` annotations and Events. The source copy is kept (state `migrated`,
+never served) for `volctl.yatabe.network/keep-source` (default 168h), then deleted.
+
+## Encrypted volumes
+
+Opt in with dedicated ZFS pools, one environment per pool. Do not retrofit a pool that
+still serves legacy plaintext volumes; leave it unconfigured to retain its old behavior.
+For example, in `/etc/volctl.conf` (or as the optional fourth installer argument):
+
+```sh
+VOLCTL_ENCRYPTED_POOLS="dev-fast=dev dev-capacity=dev labs-fast=labs"
+```
+
+On each pool host, provision the environment's 32-byte raw ZFS key as
+`/etc/volctl/keys/<environment>.key` (root-owned, mode 0400 or 0600). All eligible migration
+hosts in the same environment must have that environment's key; Dev and Labs must use
+different keys. Keep the key outside ZFS, distribute it separately from volctl, and back it
+up: a raw replica cannot be opened without it. Don't give hosts keys for environments they
+don't serve. Configure `/etc/volctl/hosts/<environment>` as a root-managed list of exact allowed
+NVMe initiator NQNs, one per line, with no NQN shared across environments. The host refuses
+unlisted initiators, including when restoring exports at boot. Run the environments on
+separate trusted initiators and isolate their NVMe/TCP networks: ZFS encryption protects
+storage and raw migration payloads, not NVMe/TCP traffic, nor does it authenticate an NQN.
+
+Use `parameters.environment: dev` and `parameters.pool: dev-fast` on the StorageClass
+(CLI: `volctl create SIZE --environment dev` with the matching pool selected). Deploy the
+updated CSI controller, agents, and host helper before enabling encrypted classes. Requests
+with a missing or mismatched environment fail on encrypted pools. If the pool's `vols`
+parent is already encrypted, it must use the same raw environment key and have the usual
+mountpoint; volctl loads the parent encryption root and lets new zvols inherit it. Otherwise,
+each new zvol is an encryption root. Encryption does not convert existing volumes.
+
+Migration only works within the same environment. The full and incremental streams are both
+raw (`zfs send -w`). Raw receive can make an inherited zvol its own encryption root on the
+destination. The receiver checks the wrapping key locally before the migrator stops the
+workload; adoption loads the key and enables the zvol before it may be exported. The
+destination never receives key bytes over the migration connection. To run a disposable
+two-pool ZFS check: `sudo sh host/test-encryption.sh SRCPOOL DSTPOOL` on a Linux ZFS test host.
+
+Encrypted `image-create` and `clone` are rejected. In particular, the plaintext golden-image
+path cannot silently decrypt an encrypted volume. CSI already rejects clone and snapshot
+content sources for all volumes.
+
+## Layout
+
+- `host/` — volctl itself (POSIX sh), systemd units, installer.
+- `csi/` — volctl-csi, the CSI driver (controller, node and per-host agent modes; see `--help`).
+  Pools are given to the controller as `--backends pool=node@ip,...`. Build with `csi/Dockerfile`.
+- `docs/` — notes on CI.
+
+## Unprivileged Incus guests
+
+Run one physical-host service per environment, with a kubeconfig for that
+environment's cluster. Each service runs the existing operation agent and a
+guest attachment service. Configure the encrypted pools, environment key and
+NQN allowlist as described below; the host's NQN must be in that environment's
+allowlist. The controller's backend names and addresses must match the host
+service's backend list. Use a separate host NQN per environment and share its
+hostnqn and hostid files with the corresponding guest node plugin, so CSI
+publishes to the physical initiator.
+
+Example host invocation (paths and addresses are deployment-specific):
+
+    KUBECONFIG=/etc/volctl/dev.kubeconfig volctl-csi --mode=incus-host --node-name=host-a --volctl=/usr/sbin/volctl --stream-addr=192.0.2.10:4421 --backends=devpool=host-a@192.0.2.10 --hostnqn-file=/etc/volctl/dev-nvme/hostnqn --incus-environment=dev --incus-project=dev --incus-guests=node-a --incus-listen=/run/volctl/dev
+
+The host creates a separate socket for each guest. Give each guest access only
+to its own socket, for example with an Incus proxy device:
+
+    incus --project dev config device add node-a volctl-socket proxy bind=container listen=unix:/run/volctl/attach.sock connect=unix:/run/volctl/dev/node-a.sock
+
+Run the guest node plugin with --mode=node, the shared --hostnqn-file,
+--incus-endpoint=/run/volctl/attach.sock and --incus-guest=node-a. Mount the
+socket and /var/lib/volctl/volumes into the node plugin container, with mount
+propagation suitable for kubelet. The host must reach the Kubernetes API and
+each configured NVMe/TCP target. Its Incus project and guest allowlist must
+contain only guests of this environment. Do not expose these sockets to other
+guests: the socket itself identifies the guest.
+
+Current limit: one guest per environment per physical host. The service refuses
+multiple guest names because CSI currently identifies the node by the physical
+host NQN. Supporting more requires unique guest node IDs mapped to the host NQN.
+
+For a staged volume the host verifies its environment and attached NQN, connects
+the NVMe device, formats a blank ext4 filesystem if needed, mounts it and adds
+an ID-shifted Incus disk device. The guest plugin bind-mounts the passed path;
+it does not access or format a block device. Unstage removes the disk device,
+unmounts and disconnects it; the controller then unpublishes the volume.
+
+## Upgrading from earlier builds
+
+`--backends`, `--target-addr`, `VOLCTL_POOL` and `VOLCTL_ADDR` no longer have built-in defaults.
+Existing deployments must set them explicitly (`--default-pool` now defaults to the first
+`--backends` pool).
+
+volctl-csi flags (placeholder values):
+
+```
+--backends=tank=node-1@192.0.2.10,fast=node-2@192.0.2.20
+--default-pool=tank
+--target-addr=192.0.2.10   # node mode, only for volumes attached before multi-pool support
+```
+
+`/etc/volctl.conf` on each host:
+
+```
+VOLCTL_POOL=tank
+VOLCTL_ADDR=192.0.2.10
+```
+
+## License
+
+Apache License 2.0; see [LICENSE](LICENSE).

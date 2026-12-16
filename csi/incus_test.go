@@ -73,7 +73,7 @@ func TestIncusSocketBindsGuest(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/attach", strings.NewReader(`{"Volume":"vol-ab","Guest":"guest-b","Pool":"missing"}`))
 	w := httptest.NewRecorder()
 	s.serve("guest-a", w, r)
-	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "unknown pool") {
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "host attachment failed") {
 		t.Fatalf("response %d %s", w.Code, w.Body.String())
 	}
 }
@@ -153,6 +153,103 @@ func TestRollbackAttachment(t *testing.T) {
 			err := rollbackAttachment(tc.view, tc.backing, tc.connected, step("view"), step("backing"), step("disconnect"))
 			if got := strings.Join(calls, " "); got != tc.want || (err != nil) != (tc.fail != "") {
 				t.Fatalf("calls %q error %v", got, err)
+			}
+		})
+	}
+}
+
+func TestAttachRecoveryStateMachine(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                             string
+		stale, orphanView, orphanBacking bool
+		fail                             string
+		wantErr                          bool
+		want                             []string
+	}{
+		{name: "new attachment", want: []string{"connect", "cap", "mount", "map", "add"}},
+		{name: "stale device", stale: true, want: []string{"remove", "connect", "cap", "mount", "map", "add"}},
+		{name: "orphan mounts", orphanView: true, orphanBacking: true, want: []string{"unmount-view", "unmount-backing", "connect", "cap", "mount", "map", "add"}},
+		{name: "add fails", fail: "add", wantErr: true, want: []string{"connect", "cap", "mount", "map", "add", "unmount-view", "unmount-backing", "disconnect"}},
+		{name: "mapping fails", fail: "map", wantErr: true, want: []string{"connect", "cap", "mount", "map", "unmount-backing", "disconnect"}},
+		{name: "rollback fails", fail: "unmount-view", wantErr: true, want: []string{"unmount-view"}, orphanView: true},
+		{name: "uncertain add", fail: "uncertain", wantErr: true, want: []string{"connect", "cap", "mount", "map", "add"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := incusRequest{Guest: "guest", Volume: "vol-ab", Pool: "dev"}
+			s := &incusService{root: "/back", expose: "/expose", guestRoot: "/guest", guests: map[string]bool{"guest": true}, backends: map[string]incusBackend{"dev": {}}}
+			view, back := s.view(r), "/back/vol-ab"
+			devices := tc.stale
+			mounts := map[string]bool{view: tc.orphanView, back: tc.orphanBacking}
+			var calls []string
+			step := func(name string) error {
+				calls = append(calls, name)
+				if tc.fail == name {
+					return fmt.Errorf("failed %s", name)
+				}
+				return nil
+			}
+			ops := attachmentOps{
+				pool: func(context.Context, incusRequest) (incusBackend, error) {
+					return incusBackend{target: "127.0.0.1"}, nil
+				},
+				source: func(context.Context, incusRequest) (string, error) {
+					if devices {
+						return view, nil
+					}
+					return "", nil
+				},
+				maps: func(context.Context, string) (idMap, idMap, error) {
+					return idMap{100000, 65536}, idMap{100000, 65536}, nil
+				},
+				mounted: func(p string) (bool, error) { return mounts[p], nil }, prepare: func(string) error { return nil },
+				unmount: func(p string) error {
+					name := "unmount-backing"
+					if p == view {
+						name = "unmount-view"
+					}
+					if err := step(name); err != nil {
+						return err
+					}
+					mounts[p] = false
+					return nil
+				},
+				connected: func(string) bool { return false }, connect: func(string, string) (string, error) { return "/dev/test", step("connect") }, disconnect: func(string) error { return step("disconnect") }, cap: func(string, string) error { return step("cap") },
+				mountBacking: func(_, p, _ string) error {
+					if err := step("mount"); err != nil {
+						return err
+					}
+					mounts[p] = true
+					return nil
+				},
+				mapView: func(_ context.Context, _, p string, _, _ idMap) error {
+					if err := step("map"); err != nil {
+						return err
+					}
+					mounts[p] = true
+					return nil
+				},
+				device: func(_ context.Context, args ...string) error {
+					action := args[2]
+					err := step(action)
+					if action == "remove" {
+						devices = false
+					}
+					if action == "add" && tc.fail == "uncertain" {
+						devices = true
+						return fmt.Errorf("failed after add")
+					}
+					return err
+				},
+			}
+			s.testOps = &ops
+			err := s.attach(context.Background(), r)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error %v", err)
+			}
+			if got := strings.Join(calls, ","); got != strings.Join(tc.want, ",") {
+				t.Fatalf("calls %s want %s", got, strings.Join(tc.want, ","))
 			}
 		})
 	}

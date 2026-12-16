@@ -11,7 +11,6 @@ import (
 	"flag"
 	"log"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,7 +37,7 @@ func main() {
 	incusEndpoint := flag.String("incus-endpoint", "", "guest attachment service Unix socket (guest node)")
 	incusGuest := flag.String("incus-guest", "", "Incus instance name (guest node)")
 	incusRoot := flag.String("incus-root", "/var/lib/volctl/volumes", "volume path inside guest")
-	incusListen := flag.String("incus-listen", "", "directory for per-guest Unix sockets (incus-host)")
+	incusListen := flag.String("incus-listen", "", "root for per-guest sockets and mapped views (incus-host)")
 	incusEnvironment := flag.String("incus-environment", "", "environment served (incus-host)")
 	incusProject := flag.String("incus-project", "", "Incus project for this environment (incus-host)")
 	incusGuests := flag.String("incus-guests", "", "comma-separated allowed guest names (incus-host)")
@@ -89,38 +88,21 @@ func main() {
 				log.Fatal(err)
 			}
 			for guest := range guests {
-				uid, gid, err := s.guestMaps(context.Background(), guest)
-				if err != nil {
-					log.Fatal(err)
-				}
 				dir := filepath.Join(*incusListen, guest, "socket")
 				if err := os.MkdirAll(dir, 0711); err != nil {
 					log.Fatal(err)
 				}
-				if err := os.Chown(dir, 0, 0); err != nil {
-					log.Fatal(err)
+				for _, p := range []string{filepath.Dir(dir), dir} {
+					if err := os.Chown(p, 0, 0); err != nil {
+						log.Fatal(err)
+					}
+					if err := os.Chmod(p, 0711); err != nil {
+						log.Fatal(err)
+					}
 				}
-				if err := os.Chmod(dir, 0711); err != nil {
-					log.Fatal(err)
-				}
-				path := filepath.Join(dir, "attach.sock")
-				if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-					log.Fatal(err)
-				}
-				ln, err := net.Listen("unix", path)
-				if err != nil {
-					log.Fatal(err)
-				}
-				if err := os.Chown(path, int(uid.base), int(gid.base)); err != nil {
-					log.Fatal(err)
-				}
-				if err := os.Chmod(path, 0600); err != nil {
-					log.Fatal(err)
-				}
-				go func() {
-					log.Fatal(http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.serve(guest, w, r) })))
-				}()
+				go s.serveGuest(guest, dir)
 			}
+
 			go capAllIO()
 		}
 		log.Printf("volctl-agent %s on %s, streams on %s", version, *nodeName, addr)

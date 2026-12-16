@@ -87,7 +87,7 @@ publishes to the physical initiator.
 
 Example host invocation (paths and addresses are deployment-specific):
 
-    KUBECONFIG=/etc/volctl/dev.kubeconfig volctl-csi --mode=incus-host --node-name=host-a --volctl=/usr/sbin/volctl --stream-addr=192.0.2.10:4421 --backends=devpool=host-a@192.0.2.10 --hostnqn-file=/etc/volctl/dev-nvme/hostnqn --incus-environment=dev --incus-project=dev --incus-guests=node-a --incus-listen=/run/volctl/dev
+    KUBECONFIG=/etc/volctl/dev.kubeconfig volctl-csi --mode=incus-host --node-name=host-a --volctl=/usr/sbin/volctl --stream-addr=192.0.2.10:4421 --backends=devpool=host-a@192.0.2.10 --hostnqn-file=/etc/volctl/dev-nvme/hostnqn --incus-environment=dev --incus-project=dev --incus-guests=node-a --incus-listen=/var/lib/volctl/expose
 
 The service requires a running unprivileged guest with contiguous UID and GID
 maps, and util-linux mount with ID-mapped bind support. Set the restricted
@@ -95,14 +95,15 @@ project's `restricted.devices.disk=allow` and `restricted.devices.disk.paths`
 to the root-owned per-guest prefix below; leave proxy devices blocked. These
 settings apply to the whole project. The prefix must contain only this guest's
 socket and mapped views, never the backing mounts or another guest's files.
-For the example, use `--incus-listen=/run/volctl` and restrict the source
-path to `/run/volctl/node-a`. Bind the socket directory, not the socket inode,
-so service restarts remain visible:
+For the example, restrict the source path to `/var/lib/volctl/expose/node-a`.
+Use a persistent host listen root so the guest can start before the service.
+Bind the socket directory, not the socket inode, under a persistent guest path
+so guest startup does not cover it with the `/run` tmpfs:
 
-    incus --project dev config device add node-a volctl-socket disk source=/run/volctl/node-a/socket path=/run/volctl shift=false
+    incus --project dev config device add node-a volctl-socket disk source=/var/lib/volctl/expose/node-a/socket path=/var/lib/volctl/socket shift=false required=false
 
 Run the guest node plugin with --mode=node, the shared --hostnqn-file,
---incus-endpoint=/run/volctl/attach.sock and --incus-guest=node-a. Mount the
+--incus-endpoint=/var/lib/volctl/socket/attach.sock and --incus-guest=node-a. Mount the
 socket and /var/lib/volctl/volumes into the node plugin container, with mount
 propagation suitable for kubelet. The host must reach the Kubernetes API and
 each configured NVMe/TCP target. Its Incus project and guest allowlist must
@@ -122,6 +123,10 @@ it does not access or format a block device. Unstage removes the disk device,
 unmounts and disconnects it; the controller then unpublishes the volume.
 
 ## Upgrading from earlier builds
+
+Before upgrading the Incus host service, unstage affected volumes and manually remove
+any remaining volctl volume disk devices created by the earlier shift=true build.
+Do not remove their backing volume data. The new service uses shift=false mapped views.
 
 `--backends`, `--target-addr`, `VOLCTL_POOL` and `VOLCTL_ADDR` no longer have built-in defaults.
 Existing deployments must set them explicitly (`--default-pool` now defaults to the first

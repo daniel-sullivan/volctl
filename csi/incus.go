@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -33,6 +34,7 @@ type incusService struct {
 	ops                                           *opClient
 	node                                          *node
 	mu                                            sync.Mutex
+	testOps                                       *attachmentOps
 }
 
 var incusGuestName = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9-]*$")
@@ -82,9 +84,15 @@ func (s *incusService) command(ctx context.Context, args ...string) error {
 	return nil
 }
 func (s *incusService) instance(ctx context.Context, guest, suffix string, dst any) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	cmd := exec.CommandContext(ctx, "incus", "query", "/1.0/instances/"+guest+suffix+"?project="+s.project)
 	out, err := cmd.Output()
 	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return fmt.Errorf("query Incus instance: %s: %w", strings.TrimSpace(string(exitErr.Stderr)), err)
+		}
 		return fmt.Errorf("query Incus instance: %w", err)
 	}
 	if err := json.Unmarshal(out, dst); err != nil {
@@ -185,6 +193,79 @@ func rollbackAttachment(view, backing, connected bool, unmountView, unmountBacki
 	}
 	return nil
 }
+
+// attachmentOps isolates the side effects of the attachment state machine.
+type attachmentOps struct {
+	pool         func(context.Context, incusRequest) (incusBackend, error)
+	source       func(context.Context, incusRequest) (string, error)
+	maps         func(context.Context, string) (idMap, idMap, error)
+	mounted      func(string) (bool, error)
+	prepare      func(string) error
+	unmount      func(string) error
+	connected    func(string) bool
+	connect      func(string, string) (string, error)
+	disconnect   func(string) error
+	cap          func(string, string) error
+	mountBacking func(string, string, string) error
+	mapView      func(context.Context, string, string, idMap, idMap) error
+	device       func(context.Context, ...string) error
+}
+
+func (s *incusService) attachmentOps() attachmentOps {
+	if s.testOps != nil {
+		return *s.testOps
+	}
+	return attachmentOps{
+		pool: s.volumePool, source: s.deviceSource, maps: s.guestMaps,
+		mounted: func(p string) (bool, error) {
+			v, e := s.node.m.IsMountPoint(p)
+			if os.IsNotExist(e) {
+				return false, nil
+			}
+			return v, e
+		},
+		prepare:   func(p string) error { return os.MkdirAll(p, 0750) },
+		unmount:   func(p string) error { return mount.CleanupMountPoint(p, s.node.m, true) },
+		connected: func(q string) bool { return subsystemDir(q) != "" }, connect: s.node.connect, disconnect: s.node.disconnect, cap: capIO,
+		mountBacking: func(dev, path, fs string) error {
+			return s.node.m.FormatAndMount(dev, path, fs, []string{"nosuid", "nodev"})
+		},
+		mapView: func(ctx context.Context, backing, view string, uid, gid idMap) error {
+			cmd := exec.CommandContext(ctx, "mount", "--bind", "--map-users", fmt.Sprintf("0:%d:%d", uid.base, uid.count), "--map-groups", fmt.Sprintf("0:%d:%d", gid.base, gid.count), backing, view)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				return fmt.Errorf("map volume: %s: %w", strings.TrimSpace(string(out)), err)
+			}
+			return nil
+		}, device: s.command,
+	}
+}
+
+// reconcileDevice removes only our stale device; an unknown source fails closed.
+func (s *incusService) reconcileDevice(ctx context.Context, r incusRequest, o attachmentOps) (bool, error) {
+	source, err := o.source(ctx, r)
+	if err != nil {
+		return false, err
+	}
+	if source == "" {
+		return false, nil
+	}
+	view := s.view(r)
+	if source != view {
+		return false, fmt.Errorf("device has another source")
+	}
+	mounted, err := o.mounted(view)
+	if err != nil {
+		return false, err
+	}
+	if mounted {
+		return true, nil
+	}
+	if err := o.device(ctx, "config", "device", "remove", r.Guest, "volctl-"+r.Volume); err != nil {
+		return false, fmt.Errorf("remove stale device: %w", err)
+	}
+	return false, nil
+}
 func (s *incusService) attach(ctx context.Context, r incusRequest) (retErr error) {
 	if err := s.validate(r); err != nil {
 		return err
@@ -194,101 +275,107 @@ func (s *incusService) attach(ctx context.Context, r incusRequest) (retErr error
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, err := s.volumePool(ctx, r)
+	o := s.attachmentOps()
+	b, err := o.pool(ctx, r)
 	if err != nil {
 		return err
 	}
 	view, backing := s.view(r), filepath.Join(s.root, r.Volume)
+	q := nqnPrefix + r.Volume
 	for guest := range s.guests {
 		other := r
 		other.Guest = guest
-		source, err := s.deviceSource(ctx, other)
+		active, err := s.reconcileDevice(ctx, other, o)
 		if err != nil {
 			return err
 		}
-		if source != "" {
-			if guest == r.Guest && source == view {
-				for _, p := range []string{backing, view} {
-					mounted, err := s.node.m.IsMountPoint(p)
-					if err != nil {
-						return err
-					}
-					if !mounted {
-						return fmt.Errorf("attached device has no mount at %s", p)
-					}
-				}
-				return nil
+		if active {
+			if guest != r.Guest {
+				return fmt.Errorf("volume attached to another guest")
 			}
-			return fmt.Errorf("volume already has a device on %s", guest)
+			mounted, err := o.mounted(backing)
+			if err != nil {
+				return err
+			}
+			if !mounted {
+				return fmt.Errorf("attached volume missing backing mount")
+			}
+			return nil
 		}
 	}
-	uid, gid, err := s.guestMaps(ctx, r.Guest)
-	if err != nil {
-		return err
-	}
-	for _, p := range []string{backing, view} {
-		if err := os.MkdirAll(p, 0750); err != nil {
-			return err
-		}
-		mounted, err := s.node.m.IsMountPoint(p)
+	// No device remains: any mounts are a pending rollback from an interrupted attempt.
+	for _, p := range []string{view, backing} {
+		mounted, err := o.mounted(p)
 		if err != nil {
 			return err
 		}
 		if mounted {
-			return fmt.Errorf("unexpected existing mount at %s", p)
+			if err := o.unmount(p); err != nil {
+				return fmt.Errorf("recover leftover mount: %w", err)
+			}
 		}
 	}
-	connected := subsystemDir(nqnPrefix+r.Volume) == ""
+	uid, gid, err := o.maps(ctx, r.Guest)
+	if err != nil {
+		return err
+	}
+	for _, p := range []string{backing, view} {
+		if err := o.prepare(p); err != nil {
+			return err
+		}
+	}
+	connected := !o.connected(q)
 	backingMounted, viewMounted := false, false
 	defer func() {
 		if retErr == nil {
 			return
 		}
-		cleanup := rollbackAttachment(viewMounted, backingMounted, connected,
-			func() error { return mount.CleanupMountPoint(view, s.node.m, true) },
-			func() error { return mount.CleanupMountPoint(backing, s.node.m, true) },
-			func() error { return s.node.disconnect(nqnPrefix + r.Volume) })
-		if cleanup != nil {
-			retErr = errors.Join(retErr, fmt.Errorf("attachment rollback: %w", cleanup))
+		err := rollbackAttachment(viewMounted, backingMounted, connected, func() error { return o.unmount(view) }, func() error { return o.unmount(backing) }, func() error { return o.disconnect(q) })
+		if err != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("attachment rollback: %w", err))
 		}
 	}()
-	dev, err := s.node.connect(nqnPrefix+r.Volume, b.target)
+	dev, err := o.connect(q, b.target)
 	if err != nil {
 		return err
 	}
-	if err := capIO(nqnPrefix+r.Volume, dev); err != nil {
+	if err := o.cap(q, dev); err != nil {
 		return err
 	}
 	fs := r.FSType
 	if fs == "" {
 		fs = "ext4"
 	}
-	if err := s.node.m.FormatAndMount(dev, backing, fs, nil); err != nil {
-		mounted, checkErr := s.node.m.IsMountPoint(backing)
+	if err := o.mountBacking(dev, backing, fs); err != nil {
+		mounted, checkErr := o.mounted(backing)
 		if checkErr != nil {
 			connected = false
-			return errors.Join(fmt.Errorf("mount volume: %w", err), checkErr)
+			return errors.Join(err, checkErr)
 		}
 		backingMounted = mounted
 		return fmt.Errorf("mount volume: %w", err)
 	}
 	backingMounted = true
-	cmd := exec.CommandContext(ctx, "mount", "--bind", "--map-users", fmt.Sprintf("0:%d:%d", uid.base, uid.count), "--map-groups", fmt.Sprintf("0:%d:%d", gid.base, gid.count), backing, view)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		mounted, checkErr := s.node.m.IsMountPoint(view)
+	if err := o.mapView(ctx, backing, view, uid, gid); err != nil {
+		mounted, checkErr := o.mounted(view)
 		if checkErr != nil {
 			connected, backingMounted = false, false
-			return errors.Join(fmt.Errorf("map volume: %s: %w", strings.TrimSpace(string(out)), err), checkErr)
+			return errors.Join(err, checkErr)
 		}
 		viewMounted = mounted
-		return fmt.Errorf("map volume: %s: %w", strings.TrimSpace(string(out)), err)
+		return err
 	}
 	viewMounted = true
-	if err := s.command(ctx, "config", "device", "add", r.Guest, "volctl-"+r.Volume, "disk", "source="+view, "path="+filepath.Join(s.guestRoot, r.Volume), "shift=false"); err != nil {
-		// A failed command can have applied the device; preserve its backing until
-		// the device can be inspected and explicitly detached.
-		source, lookupErr := s.deviceSource(context.WithoutCancel(ctx), r)
-		if lookupErr != nil || source != "" {
+	// Let an accepted add finish even if the caller disconnects; aborting the CLI
+	// can leave an Incus operation applying after an apparently absent lookup.
+	addCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	defer cancel()
+	err = o.device(addCtx, "config", "device", "add", r.Guest, "volctl-"+r.Volume, "disk", "source="+view, "path="+filepath.Join(s.guestRoot, r.Volume), "shift=false", "required=false")
+	if err != nil {
+		lookupCtx, stop := context.WithTimeout(context.Background(), 15*time.Second)
+		defer stop()
+		source, lookupErr := o.source(lookupCtx, r)
+		if lookupErr != nil || source != "" || addCtx.Err() != nil {
 			connected, backingMounted, viewMounted = false, false, false
 			return errors.Join(err, lookupErr)
 		}
@@ -355,6 +442,71 @@ func (s *incusService) detach(ctx context.Context, r incusRequest) error {
 	}
 	return s.node.disconnect(nqnPrefix + r.Volume)
 }
+
+// serveGuest prepares the disk source before the guest starts, then waits for
+// its current idmap. Stale devices are removed before socket service starts.
+func (s *incusService) serveGuest(guest, dir string) {
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		err := s.reconcileGuest(ctx, guest)
+		var uid, gid idMap
+		if err == nil {
+			uid, gid, err = s.guestMaps(ctx, guest)
+		}
+		cancel()
+		if err != nil {
+			log.Printf("waiting for guest %s: %v", guest, err)
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		path := filepath.Join(dir, "attach.sock")
+		if err = os.Remove(path); err != nil && !os.IsNotExist(err) {
+			log.Printf("socket cleanup: %v", err)
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		ln, err := net.Listen("unix", path)
+		if err != nil {
+			log.Printf("socket listen: %v", err)
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		if err = os.Chown(path, int(uid.base), int(gid.base)); err == nil {
+			err = os.Chmod(path, 0600)
+		}
+		if err != nil {
+			ln.Close()
+			log.Printf("socket ownership: %v", err)
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		if err = http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.serve(guest, w, r) })); err != nil {
+			log.Printf("socket service: %v", err)
+		}
+	}
+}
+func (s *incusService) reconcileGuest(ctx context.Context, guest string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var instance struct{ Devices map[string]map[string]string }
+	if err := s.instance(ctx, guest, "", &instance); err != nil {
+		return err
+	}
+	if instance.Devices == nil {
+		return fmt.Errorf("missing Incus devices")
+	}
+	o := s.attachmentOps()
+	for name := range instance.Devices {
+		id := strings.TrimPrefix(name, "volctl-")
+		if name == id || !incusVolumeID.MatchString(id) {
+			continue
+		}
+		if _, err := s.reconcileDevice(ctx, incusRequest{Guest: guest, Volume: id}, o); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 func (s *incusService) serve(guest string, w http.ResponseWriter, req *http.Request) {
 	if req.Method != http.MethodPost {
 		http.Error(w, "POST required", 405)
@@ -377,7 +529,8 @@ func (s *incusService) serve(guest string, w http.ResponseWriter, req *http.Requ
 		return
 	}
 	if err != nil {
-		http.Error(w, err.Error(), 400)
+		log.Printf("Incus attachment %s: %v", req.URL.Path, err)
+		http.Error(w, "host attachment failed; see host logs", 400)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

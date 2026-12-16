@@ -1,3 +1,3 @@
 # CI
 
-No CI workflow is enabled. A GitHub Actions workflow would go in `.github/workflows/`: build and vet `csi/` (see `csi/Dockerfile`), then optionally publish an image to a registry of your choice.
+GitHub Actions runs formatting, go vet and race-enabled Go tests for the CSI module on pull requests and pushes to main. The Go version comes from csi/go.mod.

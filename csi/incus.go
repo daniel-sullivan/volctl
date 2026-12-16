@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,12 +27,12 @@ import (
 type incusRequest struct{ Volume, Pool, Guest, FSType string }
 type incusBackend struct{ host, target string }
 type incusService struct {
-	environment, project, root, guestRoot string
-	guests                                map[string]bool
-	backends                              map[string]incusBackend
-	ops                                   *opClient
-	node                                  *node
-	mu                                    sync.Mutex
+	environment, project, root, guestRoot, expose string
+	guests                                        map[string]bool
+	backends                                      map[string]incusBackend
+	ops                                           *opClient
+	node                                          *node
+	mu                                            sync.Mutex
 }
 
 var incusGuestName = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9-]*$")
@@ -79,30 +81,111 @@ func (s *incusService) command(ctx context.Context, args ...string) error {
 	}
 	return nil
 }
-func (s *incusService) deviceSource(ctx context.Context, r incusRequest) (string, error) {
-	list := exec.CommandContext(ctx, "incus", "--project", s.project, "config", "device", "list", r.Guest)
-	devices, err := list.Output()
-	if err != nil {
-		return "", fmt.Errorf("list Incus devices: %w", err)
-	}
-	found := false
-	for _, device := range strings.Fields(string(devices)) {
-		if device == "volctl-"+r.Volume {
-			found = true
-			break
-		}
-	}
-	if !found {
-		return "", nil
-	}
-	cmd := exec.CommandContext(ctx, "incus", "--project", s.project, "config", "device", "get", r.Guest, "volctl-"+r.Volume, "source")
+func (s *incusService) instance(ctx context.Context, guest, suffix string, dst any) error {
+	cmd := exec.CommandContext(ctx, "incus", "query", "/1.0/instances/"+guest+suffix+"?project="+s.project)
 	out, err := cmd.Output()
 	if err != nil {
+		return fmt.Errorf("query Incus instance: %w", err)
+	}
+	if err := json.Unmarshal(out, dst); err != nil {
+		return fmt.Errorf("parse Incus instance: %w", err)
+	}
+	return nil
+}
+func (s *incusService) deviceSource(ctx context.Context, r incusRequest) (string, error) {
+	var instance struct{ Devices map[string]map[string]string }
+	if err := s.instance(ctx, r.Guest, "", &instance); err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(string(out)), nil
+	return lookupVolumeDevice(instance.Devices, r, s.guestRoot)
 }
-func (s *incusService) attach(ctx context.Context, r incusRequest) error {
+func lookupVolumeDevice(devices map[string]map[string]string, r incusRequest, guestRoot string) (string, error) {
+	if devices == nil {
+		return "", fmt.Errorf("missing Incus devices")
+	}
+	dev, ok := devices["volctl-"+r.Volume]
+	if !ok {
+		return "", nil
+	}
+	if dev["type"] != "disk" || dev["source"] == "" || dev["path"] != filepath.Join(guestRoot, r.Volume) || dev["shift"] != "false" {
+		return "", fmt.Errorf("unexpected Incus volume device configuration")
+	}
+	return dev["source"], nil
+}
+
+type idMap struct{ base, count uint64 }
+
+func parseIDMap(data []byte) (idMap, error) {
+	fields := strings.Fields(string(data))
+	if len(fields) != 3 {
+		return idMap{}, fmt.Errorf("expected one contiguous mapping")
+	}
+	var values [3]uint64
+	for i, f := range fields {
+		v, err := strconv.ParseUint(f, 10, 32)
+		if err != nil {
+			return idMap{}, fmt.Errorf("invalid mapping: %w", err)
+		}
+		values[i] = v
+	}
+	if values[0] != 0 || values[1] == 0 || values[2] < 65536 || values[1]+values[2] > 4294967295 {
+		return idMap{}, fmt.Errorf("unexpected guest mapping")
+	}
+	return idMap{values[1], values[2]}, nil
+}
+func (s *incusService) guestMaps(ctx context.Context, guest string) (idMap, idMap, error) {
+	var state struct {
+		PID    int
+		Status string
+	}
+	if err := s.instance(ctx, guest, "/state", &state); err != nil {
+		return idMap{}, idMap{}, err
+	}
+	if state.PID <= 0 || !strings.EqualFold(state.Status, "running") {
+		return idMap{}, idMap{}, fmt.Errorf("guest is not running")
+	}
+	read := func(name string) (idMap, error) {
+		data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(state.PID), name))
+		if err != nil {
+			return idMap{}, err
+		}
+		return parseIDMap(data)
+	}
+	uid, err := read("uid_map")
+	if err != nil {
+		return idMap{}, idMap{}, fmt.Errorf("guest uid map: %w", err)
+	}
+	gid, err := read("gid_map")
+	if err != nil {
+		return idMap{}, idMap{}, fmt.Errorf("guest gid map: %w", err)
+	}
+	return uid, gid, nil
+}
+func (s *incusService) view(r incusRequest) string {
+	return filepath.Join(s.expose, r.Guest, "mounts", r.Volume)
+}
+
+// Rollback is ordered: disconnecting a device while either mount remains
+// would invalidate a live filesystem.
+func rollbackAttachment(view, backing, connected bool, unmountView, unmountBacking, disconnect func() error) error {
+	if view {
+		if err := unmountView(); err != nil {
+			return fmt.Errorf("unmount view: %w", err)
+		}
+	}
+	if backing {
+		if err := unmountBacking(); err != nil {
+			return fmt.Errorf("unmount backing: %w", err)
+		}
+	}
+	if connected {
+		if err := disconnect(); err != nil {
+			return fmt.Errorf("disconnect: %w", err)
+		}
+	}
+	return nil
+}
+func (s *incusService) attach(ctx context.Context, r incusRequest) (retErr error) {
 	if err := s.validate(r); err != nil {
 		return err
 	}
@@ -115,6 +198,7 @@ func (s *incusService) attach(ctx context.Context, r incusRequest) error {
 	if err != nil {
 		return err
 	}
+	view, backing := s.view(r), filepath.Join(s.root, r.Volume)
 	for guest := range s.guests {
 		other := r
 		other.Guest = guest
@@ -122,11 +206,52 @@ func (s *incusService) attach(ctx context.Context, r incusRequest) error {
 		if err != nil {
 			return err
 		}
-		if source != "" && guest != r.Guest {
-			return fmt.Errorf("volume is attached to guest %s", guest)
+		if source != "" {
+			if guest == r.Guest && source == view {
+				for _, p := range []string{backing, view} {
+					mounted, err := s.node.m.IsMountPoint(p)
+					if err != nil {
+						return err
+					}
+					if !mounted {
+						return fmt.Errorf("attached device has no mount at %s", p)
+					}
+				}
+				return nil
+			}
+			return fmt.Errorf("volume already has a device on %s", guest)
 		}
 	}
-	path := filepath.Join(s.root, r.Volume)
+	uid, gid, err := s.guestMaps(ctx, r.Guest)
+	if err != nil {
+		return err
+	}
+	for _, p := range []string{backing, view} {
+		if err := os.MkdirAll(p, 0750); err != nil {
+			return err
+		}
+		mounted, err := s.node.m.IsMountPoint(p)
+		if err != nil {
+			return err
+		}
+		if mounted {
+			return fmt.Errorf("unexpected existing mount at %s", p)
+		}
+	}
+	connected := subsystemDir(nqnPrefix+r.Volume) == ""
+	backingMounted, viewMounted := false, false
+	defer func() {
+		if retErr == nil {
+			return
+		}
+		cleanup := rollbackAttachment(viewMounted, backingMounted, connected,
+			func() error { return mount.CleanupMountPoint(view, s.node.m, true) },
+			func() error { return mount.CleanupMountPoint(backing, s.node.m, true) },
+			func() error { return s.node.disconnect(nqnPrefix + r.Volume) })
+		if cleanup != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("attachment rollback: %w", cleanup))
+		}
+	}()
 	dev, err := s.node.connect(nqnPrefix+r.Volume, b.target)
 	if err != nil {
 		return err
@@ -134,31 +259,42 @@ func (s *incusService) attach(ctx context.Context, r incusRequest) error {
 	if err := capIO(nqnPrefix+r.Volume, dev); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(path, 0750); err != nil {
+	fs := r.FSType
+	if fs == "" {
+		fs = "ext4"
+	}
+	if err := s.node.m.FormatAndMount(dev, backing, fs, nil); err != nil {
+		mounted, checkErr := s.node.m.IsMountPoint(backing)
+		if checkErr != nil {
+			connected = false
+			return errors.Join(fmt.Errorf("mount volume: %w", err), checkErr)
+		}
+		backingMounted = mounted
+		return fmt.Errorf("mount volume: %w", err)
+	}
+	backingMounted = true
+	cmd := exec.CommandContext(ctx, "mount", "--bind", "--map-users", fmt.Sprintf("0:%d:%d", uid.base, uid.count), "--map-groups", fmt.Sprintf("0:%d:%d", gid.base, gid.count), backing, view)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		mounted, checkErr := s.node.m.IsMountPoint(view)
+		if checkErr != nil {
+			connected, backingMounted = false, false
+			return errors.Join(fmt.Errorf("map volume: %s: %w", strings.TrimSpace(string(out)), err), checkErr)
+		}
+		viewMounted = mounted
+		return fmt.Errorf("map volume: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	viewMounted = true
+	if err := s.command(ctx, "config", "device", "add", r.Guest, "volctl-"+r.Volume, "disk", "source="+view, "path="+filepath.Join(s.guestRoot, r.Volume), "shift=false"); err != nil {
+		// A failed command can have applied the device; preserve its backing until
+		// the device can be inspected and explicitly detached.
+		source, lookupErr := s.deviceSource(context.WithoutCancel(ctx), r)
+		if lookupErr != nil || source != "" {
+			connected, backingMounted, viewMounted = false, false, false
+			return errors.Join(err, lookupErr)
+		}
 		return err
 	}
-	mounted, err := s.node.m.IsMountPoint(path)
-	if err != nil {
-		return err
-	}
-	if !mounted {
-		fs := r.FSType
-		if fs == "" {
-			fs = "ext4"
-		}
-		if err := s.node.m.FormatAndMount(dev, path, fs, nil); err != nil {
-			return fmt.Errorf("mount volume: %w", err)
-		}
-	}
-	if source, err := s.deviceSource(ctx, r); err != nil {
-		return err
-	} else if source != "" {
-		if source == path {
-			return nil
-		}
-		return fmt.Errorf("device already has another source")
-	}
-	return s.command(ctx, "config", "device", "add", r.Guest, "volctl-"+r.Volume, "disk", "source="+path, "path="+filepath.Join(s.guestRoot, r.Volume), "shift=true")
+	return nil
 }
 func (s *incusService) detach(ctx context.Context, r incusRequest) error {
 	if err := s.validate(r); err != nil {
@@ -166,7 +302,7 @@ func (s *incusService) detach(ctx context.Context, r incusRequest) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	path := filepath.Join(s.root, r.Volume)
+	view, backing := s.view(r), filepath.Join(s.root, r.Volume)
 	source, err := s.deviceSource(ctx, r)
 	if err != nil {
 		return err
@@ -185,26 +321,37 @@ func (s *incusService) detach(ctx context.Context, r incusRequest) error {
 			return fmt.Errorf("volume is attached to guest %s", guest)
 		}
 	}
-	mounted, err := s.node.m.IsMountPoint(path)
+	vm, err := s.node.m.IsMountPoint(view)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if source == "" && !mounted && subsystemDir(nqnPrefix+r.Volume) == "" {
+	bm, err := s.node.m.IsMountPoint(backing)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if source == "" && !vm && !bm && subsystemDir(nqnPrefix+r.Volume) == "" {
 		return nil
 	}
 	if _, err := s.volumePool(ctx, r); err != nil {
 		return err
 	}
 	if source != "" {
-		if source != path {
+		if source != view {
 			return fmt.Errorf("device has another source")
 		}
 		if err := s.command(ctx, "config", "device", "remove", r.Guest, "volctl-"+r.Volume); err != nil {
 			return err
 		}
 	}
-	if err := mount.CleanupMountPoint(path, s.node.m, true); err != nil {
-		return fmt.Errorf("unmount: %w", err)
+	if vm {
+		if err := mount.CleanupMountPoint(view, s.node.m, true); err != nil {
+			return fmt.Errorf("unmount mapped view: %w", err)
+		}
+	}
+	if bm {
+		if err := mount.CleanupMountPoint(backing, s.node.m, true); err != nil {
+			return fmt.Errorf("unmount backing: %w", err)
+		}
 	}
 	return s.node.disconnect(nqnPrefix + r.Volume)
 }

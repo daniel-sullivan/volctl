@@ -84,17 +84,37 @@ func main() {
 				log.Fatal(err)
 			}
 			a.environment = *incusEnvironment
-			s := &incusService{environment: *incusEnvironment, project: *incusProject, root: *incusMountRoot, guestRoot: *incusRoot, guests: guests, backends: back, ops: &opClient{dc: kc.dyn}, node: n}
+			s := &incusService{environment: *incusEnvironment, project: *incusProject, root: *incusMountRoot, guestRoot: *incusRoot, expose: *incusListen, guests: guests, backends: back, ops: &opClient{dc: kc.dyn}, node: n}
 			if err := os.MkdirAll(*incusListen, 0700); err != nil {
 				log.Fatal(err)
 			}
 			for guest := range guests {
-				path := filepath.Join(*incusListen, guest+".sock")
+				uid, gid, err := s.guestMaps(context.Background(), guest)
+				if err != nil {
+					log.Fatal(err)
+				}
+				dir := filepath.Join(*incusListen, guest, "socket")
+				if err := os.MkdirAll(dir, 0711); err != nil {
+					log.Fatal(err)
+				}
+				if err := os.Chown(dir, 0, 0); err != nil {
+					log.Fatal(err)
+				}
+				if err := os.Chmod(dir, 0711); err != nil {
+					log.Fatal(err)
+				}
+				path := filepath.Join(dir, "attach.sock")
 				if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 					log.Fatal(err)
 				}
 				ln, err := net.Listen("unix", path)
 				if err != nil {
+					log.Fatal(err)
+				}
+				if err := os.Chown(path, int(uid.base), int(gid.base)); err != nil {
+					log.Fatal(err)
+				}
+				if err := os.Chmod(path, 0600); err != nil {
 					log.Fatal(err)
 				}
 				go func() {

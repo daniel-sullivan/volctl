@@ -89,10 +89,17 @@ Example host invocation (paths and addresses are deployment-specific):
 
     KUBECONFIG=/etc/volctl/dev.kubeconfig volctl-csi --mode=incus-host --node-name=host-a --volctl=/usr/sbin/volctl --stream-addr=192.0.2.10:4421 --backends=devpool=host-a@192.0.2.10 --hostnqn-file=/etc/volctl/dev-nvme/hostnqn --incus-environment=dev --incus-project=dev --incus-guests=node-a --incus-listen=/run/volctl/dev
 
-The host creates a separate socket for each guest. Give each guest access only
-to its own socket, for example with an Incus proxy device:
+The service requires a running unprivileged guest with contiguous UID and GID
+maps, and util-linux mount with ID-mapped bind support. Set the restricted
+project's `restricted.devices.disk=allow` and `restricted.devices.disk.paths`
+to the root-owned per-guest prefix below; leave proxy devices blocked. These
+settings apply to the whole project. The prefix must contain only this guest's
+socket and mapped views, never the backing mounts or another guest's files.
+For the example, use `--incus-listen=/run/volctl` and restrict the source
+path to `/run/volctl/node-a`. Bind the socket directory, not the socket inode,
+so service restarts remain visible:
 
-    incus --project dev config device add node-a volctl-socket proxy bind=container listen=unix:/run/volctl/attach.sock connect=unix:/run/volctl/dev/node-a.sock
+    incus --project dev config device add node-a volctl-socket disk source=/run/volctl/node-a/socket path=/run/volctl shift=false
 
 Run the guest node plugin with --mode=node, the shared --hostnqn-file,
 --incus-endpoint=/run/volctl/attach.sock and --incus-guest=node-a. Mount the
@@ -108,7 +115,9 @@ host NQN. Supporting more requires unique guest node IDs mapped to the host NQN.
 
 For a staged volume the host verifies its environment and attached NQN, connects
 the NVMe device, formats a blank ext4 filesystem if needed, mounts it and adds
-an ID-shifted Incus disk device. The guest plugin bind-mounts the passed path;
+an ID-mapped view under the restricted prefix as an Incus disk with `shift=false`.
+The private backing mount is under `--incus-mount-root`, outside that prefix.
+The guest plugin bind-mounts the passed path;
 it does not access or format a block device. Unstage removes the disk device,
 unmounts and disconnects it; the controller then unpublishes the volume.
 

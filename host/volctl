@@ -31,6 +31,7 @@
 # the environment picks one of them for a command (the volctl-agent sets it per operation);
 # without it, reconcile and reap run for every pool and other commands use the first.
 # VOLCTL_ENCRYPTED_POOLS="pool=environment ..." opts pools into native encryption.
+# VOLCTL_ZFS_DISABLE_COMPRESSION_DEDUP=1 sets both off on new and received ZFS volumes.
 # VOLCTL_CEPH_POOLS="pool=owner:environment ..." selects encrypted RBD for listed pools.
 # Migration between hosts (zfs send/recv) is driven by the volctl-csi migrator (PVC annotation volctl.yatabe.network/pool); volume ids and NQNs
 # stay the same, so Kubernetes PVs never change.
@@ -291,6 +292,15 @@ class_zfs_opts() { # scratch: crash-unsafe but fast; persistent: flushes honoure
 	[ "$CLASS" = scratch ] && echo "-o sync=disabled" || echo "-o sync=standard"
 }
 
+# Only emit fixed argument words. Callers intentionally split these options.
+zfs_write_policy() {
+	if [ "${VOLCTL_ZFS_DISABLE_COMPRESSION_DEDUP:-}" = 1 ]; then
+		echo '-o compression=off -o dedup=off'
+	elif [ "$1" = create ]; then
+		echo '-o compression=lz4'
+	fi
+}
+
 stamp_new() { # vol origin
 	local v=$1 t; t=$(now)
 	setp "$v" owner="$OWNER" class="$CLASS" lifecycle="$LIFECYCLE" name="${NAME:-}" created="$t" origin="$2" state=available host= attached= || return 1
@@ -311,7 +321,7 @@ cmd_create() {
 	else
 		set --
 	fi
-	zfs create -s -V "$SIZE" -o volblocksize=16k -o compression=lz4 $(class_zfs_opts) "$@" "$VOLROOT/$v" || die "zfs create failed"
+	zfs create -s -V "$SIZE" -o volblocksize=16k $(zfs_write_policy create) $(class_zfs_opts) "$@" "$VOLROOT/$v" || die "zfs create failed"
 	stamp_new "$v" "new" || { zfs destroy "$VOLROOT/$v"; die "cannot set properties"; }
 	event "$v" create "size=$SIZE class=$CLASS lifecycle=$LIFECYCLE name=${NAME:-}"
 	echo "$v"
@@ -327,7 +337,7 @@ cmd_clone() {
 	encryption=$(zprop encryption "$IMGROOT/${src%@*}") || die "cannot inspect image encryption"
 	[ "$encryption" = off ] || die "encrypted image clones are not supported"
 	local v; v=$(newid)
-	zfs clone $(class_zfs_opts) "$IMGROOT/$src" "$VOLROOT/$v" || die "zfs clone failed"
+	zfs clone $(zfs_write_policy clone) $(class_zfs_opts) "$IMGROOT/$src" "$VOLROOT/$v" || die "zfs clone failed"
 	[ -n "$SIZE" ] && { zfs set volsize="$SIZE" "$VOLROOT/$v" || { zfs destroy "$VOLROOT/$v"; die "resize failed"; }; }
 	stamp_new "$v" "$src" || { zfs destroy "$VOLROOT/$v"; die "cannot set properties"; }
 	event "$v" clone "from=$src class=$CLASS lifecycle=$LIFECYCLE name=${NAME:-}"
@@ -383,7 +393,7 @@ cmd_image_create() { # NAME FROM-VOL: full copy via send|recv, so the image neve
 	zfs list -H "$IMGROOT/$n" >/dev/null 2>&1 && die "image $n exists"
 	local tmp=img-$(now)
 	zfs snapshot "$VOLROOT/$v@$tmp" || die snapshot
-	zfs send "$VOLROOT/$v@$tmp" | zfs recv -o readonly=on -o "$P:owner=$OWNER" "$IMGROOT/$n" || { zfs destroy "$VOLROOT/$v@$tmp"; die "send/recv failed"; }
+	zfs send "$VOLROOT/$v@$tmp" | zfs recv -o readonly=on $(zfs_write_policy recv) -o "$P:owner=$OWNER" "$IMGROOT/$n" || { zfs destroy "$VOLROOT/$v@$tmp"; die "send/recv failed"; }
 	zfs destroy "$VOLROOT/$v@$tmp"; zfs destroy "$IMGROOT/$n@$tmp" 2>/dev/null
 	zfs snapshot "$IMGROOT/$n@base"
 	event "$v" image-create "image=$n@base"
@@ -533,13 +543,13 @@ cmd_recv() { # VOL < stream: a copy that is never served until `adopt`
 	if [ -n "$ENVIRONMENT" ]; then
 		# Never expose a device during receive. Unlock/verify the raw wrapping key before
 		# reporting success; adoption/attach make the local zvol device available later.
-		zfs recv -F -u -o "$P:state=migrated" -o "$P:environment=$ENVIRONMENT" -o volmode=none "$ds" || die "zfs raw recv failed"
+		zfs recv -F -u -o "$P:state=migrated" -o "$P:environment=$ENVIRONMENT" -o volmode=none $(zfs_write_policy recv) "$ds" || die "zfs raw recv failed"
 		need_vol "$v"
 		check_volume_environment "$v"
 		[ -n "$existing" ] || [ "$(zprop encryptionroot "$ds")" = "$ds" ] || die "$ds was not received as a raw encrypted root"
 		unlock_dataset "$ds" check
 	else
-		zfs recv -F -u -o "$P:state=migrated" -o volmode=none "$ds" || die "zfs recv failed"
+		zfs recv -F -u -o "$P:state=migrated" -o volmode=none $(zfs_write_policy recv) "$ds" || die "zfs recv failed"
 		need_vol "$v"
 		check_volume_environment "$v"
 	fi

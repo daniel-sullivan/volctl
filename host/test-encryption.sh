@@ -24,6 +24,7 @@ trap cleanup EXIT
 export VOLCTL_POOL="$src" VOLCTL_POOLS="$src $dst" VOLCTL_ADDR=127.0.0.1 VOLCTL_CONFIG_DIR=$tmp/config
 export VOLCTL_OWNER=dev
 export VOLCTL_ENCRYPTED_POOLS="$src=dev $dst=dev"
+export VOLCTL_ZFS_DISABLE_COMPRESSION_DEDUP=1
 install -d -m 0700 "$VOLCTL_CONFIG_DIR/keys" "$VOLCTL_CONFIG_DIR/hosts" "$VOLCTL_CONFIG_DIR/owners"
 umask 077
 dd if=/dev/urandom of="$VOLCTL_CONFIG_DIR/keys/dev.key" bs=32 count=1 status=none
@@ -33,6 +34,10 @@ key=file://$VOLCTL_CONFIG_DIR/keys/dev.key
 source_cmd() { VOLCTL_SELECT=$src "$volctl" "$@"; }
 dest_cmd() { VOLCTL_SELECT=$dst "$volctl" "$@"; }
 zprop() { zfs get -H -o value "$1" "$2"; }
+assert_volume_policy() {
+	[ "$(zprop compression "$1")" = off ]
+	[ "$(zprop dedup "$1")" = off ]
+}
 wait_dev() {
 	for i in $(seq 15); do
 		[ ! -b "$1" ] || return 0
@@ -51,9 +56,11 @@ must_fail() {
 }
 
 # Leave dst/vols unencrypted to exercise both local-root and inherited encrypted create.
-zfs create -o mountpoint="/$src/vols" -o encryption=on -o keyformat=raw -o keylocation="$key" "$src/vols"
+zfs create -o mountpoint="/$src/vols" -o encryption=on -o keyformat=raw -o keylocation="$key" -o compression=lz4 -o dedup=on "$src/vols"
 v=$(source_cmd create 64M --environment dev --class persistent)
 local_root=$(dest_cmd create 64M --environment dev --class persistent)
+assert_volume_policy "$src/vols/$v"
+assert_volume_policy "$dst/vols/$local_root"
 [ "$(zprop encryptionroot "$src/vols/$v")" = "$src/vols" ]
 [ "$(zprop encryptionroot "$dst/vols/$local_root")" = "$dst/vols/$local_root" ]
 [ "$(zprop keyformat "$dst/vols/$local_root")" = raw ]
@@ -66,9 +73,13 @@ ddev=/dev/zvol/$dst/vols/$v
 wait_dev "$sdev"
 dd if=/dev/urandom of="$tmp/base" bs=16K count=1 status=none
 dd if="$tmp/base" of="$sdev" bs=16K count=1 conv=fsync status=none
+# A pre-existing source can carry old receive properties; the target must not
+# inherit them. Setting properties does not rewrite already allocated blocks.
+zfs set compression=lz4 dedup=on "$src/vols/$v"
 source_cmd snapshot "$v" base
 source_cmd send "$v" base --environment dev > "$tmp/stream"
 dest_cmd recv "$v" --environment dev < "$tmp/stream"
+assert_volume_policy "$dst/vols/$v"
 [ "$(zprop volctl:owner "$dst/vols/$v")" = dev ]
 dest_cmd check-received "$v" dev
 [ "$(zprop encryptionroot "$dst/vols/$v")" = "$dst/vols/$v" ]
@@ -91,6 +102,7 @@ dd if="$tmp/final" of="$sdev" bs=16K count=1 conv=fsync status=none
 source_cmd snapshot "$v" final
 source_cmd send "$v" final --from base --props --environment dev > "$tmp/stream"
 dest_cmd recv "$v" --environment dev < "$tmp/stream"
+assert_volume_policy "$dst/vols/$v"
 dest_cmd check-received "$v" dev
 dest_cmd adopt "$v"
 wait_dev "$ddev"

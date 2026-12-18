@@ -7,6 +7,16 @@ Runs on every host that offers a ZFS pool to the cluster (volctl-csi selects the
 StorageClass). Each host sets, in `/etc/volctl.conf`, `VOLCTL_POOL` (or `VOLCTL_POOLS`) and
 `VOLCTL_ADDR`, the address its NVMe/TCP port (4420) listens on. Volumes live in `POOL/vols`.
 
+To give an owner a separate IPv4 listener on the same storage host, set
+`VOLCTL_LISTENERS="owner=2@192.0.2.20"` in `/etc/volctl.conf`, replacing the
+example owner and address with the real owner and a locally assigned IPv4 address
+reachable from authorized initiators. Unlisted owners keep configfs port ID 1 and
+`VOLCTL_ADDR`. Each explicit owner needs a distinct configfs port ID (2–65535)
+and address; the TCP port remains 4420. Point that owner's CSI backend and Incus
+attachment backend at the same address. An existing port with different attributes
+is refused, not reconfigured. Detach volumes on their original listener before
+moving an owner to a new one. The per-volume owner and per-host NQN checks are unchanged.
+
 Install on a systemd host: `host/install.sh SSH-TARGET POOL ADDR`;
 nvmet-tcp loaded at boot; `volctl reconcile` at boot and `volctl reap` every minute
 (systemd units here; cron and an init script elsewhere). Label the host's node

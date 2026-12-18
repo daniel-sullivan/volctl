@@ -33,6 +33,8 @@
 # the environment picks one of them for a command (the volctl-agent sets it per operation);
 # without it, reconcile and reap run for every pool and other commands use the first.
 # VOLCTL_ENCRYPTED_POOLS="pool=environment ..." opts pools into native encryption.
+# VOLCTL_LISTENERS="owner=port@ipv4 ..." selects distinct NVMe/TCP listeners by owner.
+# Unlisted owners use configfs port 1 and VOLCTL_ADDR; TCP port is always 4420.
 # VOLCTL_ZFS_DISABLE_COMPRESSION_DEDUP=1 sets both off on new and received ZFS volumes.
 # VOLCTL_CEPH_POOLS="pool=owner:environment ..." selects encrypted RBD for listed pools.
 # Migration between hosts (zfs send/recv) is driven by the volctl-csi migrator (PVC annotation volctl.yatabe.network/pool); volume ids and NQNs
@@ -56,9 +58,6 @@ IMGROOT=$POOL/images
 VOLROOT_MNT=/$VOLROOT
 CONF_DIR=${VOLCTL_CONFIG_DIR:-/etc/volctl}
 NQN_PREFIX=nqn.2026-12.network.yatabe
-PORT_ID=1
-PORT_ADDR=${VOLCTL_ADDR:-}
-[ -n "$PORT_ADDR" ] || { echo "volctl: set VOLCTL_ADDR (NVMe/TCP listen address) in /etc/volctl.conf" >&2; exit 1; }
 PORT_SVC=4420
 NVMET=/sys/kernel/config/nvmet
 GRACE=600            # seconds a never-attached delete-on-detach volume may exist
@@ -207,14 +206,61 @@ init_root() {
 }
 
 # ---- nvmet --------------------------------------------------------------------------
+nvmet_select_port() {
+	local listener owner binding id addr owners=' ' ids=' 1 ' addrs=" ${VOLCTL_ADDR:-} "
+	PORT_ID=1
+	PORT_ADDR=${VOLCTL_ADDR:-}
+	for listener in ${VOLCTL_LISTENERS:-}; do
+		case "$listener" in *=*@*) ;; *) die "invalid listener entry (want owner=port@ipv4)";; esac
+		owner=${listener%%=*}; binding=${listener#*=}; id=${binding%%@*}; addr=${binding#*@}
+		case "$owner" in ''|-*|*-|*--*|*[!a-z0-9-]*) die "invalid listener owner";; esac
+		case "$id" in ''|0*|*[!0-9]*|??????*) die "invalid listener port ID";; esac
+		[ "$id" -le 65535 ] || die "invalid listener port ID"
+		case "$addr" in ''|*[!0-9.]*) die "invalid listener IPv4 address";; esac
+		# Reject ambiguous forms such as leading zeroes and the wildcard address;
+		# wildcard would claim every owner's listener on TCP 4420.
+		printf '%s\n' "$addr" | awk -F. 'NF != 4 || $0 == "0.0.0.0" {exit 1} {for(i=1;i<=4;i++) if($i !~ /^(0|[1-9][0-9]*)$/ || $i > 255) exit 1}' || die "invalid listener IPv4 address"
+		case "$owners" in *" $owner "*) die "duplicate listener owner $owner";; esac
+		case "$ids" in *" $id "*) die "listener port ID $id already assigned";; esac
+		case "$addrs" in *" $addr "*) die "listener address $addr already assigned";; esac
+		[ "${VOLCTL_ADDR:-}" != 0.0.0.0 ] || die "cannot configure dedicated listeners with a wildcard default"
+		owners="$owners$owner "; ids="$ids$id "; addrs="$addrs$addr "
+		if [ "$OWNER" = "$owner" ]; then PORT_ID=$id; PORT_ADDR=$addr; fi
+	done
+	[ -n "$PORT_ADDR" ] || die "set VOLCTL_ADDR (NVMe/TCP listen address) in /etc/volctl.conf"
+}
+
+nvmet_port_matches() {
+	local p=$NVMET/ports/$PORT_ID
+	[ "$(cat "$p/addr_trtype")" = tcp ] && [ "$(cat "$p/addr_adrfam")" = ipv4 ] &&
+		[ "$(cat "$p/addr_traddr")" = "$PORT_ADDR" ] && [ "$(cat "$p/addr_trsvcid")" = "$PORT_SVC" ]
+}
+
 nvmet_up() {
 	[ -d /sys/module/nvmet_tcp ] || modprobe nvmet-tcp || die "nvmet-tcp not available"
 	mount | grep -q ' /sys/kernel/config ' || mount -t configfs none /sys/kernel/config || die "configfs"
 	local p=$NVMET/ports/$PORT_ID
-	if [ ! -d $p ]; then
-		mkdir $p && echo tcp > $p/addr_trtype && echo ipv4 > $p/addr_adrfam &&
-		echo "$PORT_ADDR" > $p/addr_traddr && echo $PORT_SVC > $p/addr_trsvcid || die "cannot create port"
+	if [ -d "$p" ]; then
+		nvmet_port_matches || die "NVMe port ID $PORT_ID is not configured for $PORT_ADDR:$PORT_SVC; refusing to reuse it"
+	else
+		mkdir "$p" || die "cannot create NVMe port ID $PORT_ID"
+		if ! { echo tcp > "$p/addr_trtype" && echo ipv4 > "$p/addr_adrfam" &&
+			echo "$PORT_ADDR" > "$p/addr_traddr" && echo "$PORT_SVC" > "$p/addr_trsvcid"; }; then
+			rmdir "$p"
+			die "cannot configure NVMe port ID $PORT_ID"
+		fi
 	fi
+}
+
+# NQNs identify global subsystems, not per-port namespaces. Never modify one
+# attached elsewhere, including when an old configuration moved this owner.
+nvmet_other_port() {
+	local p v=$(nqn "$1")
+	for p in "$NVMET"/ports/*; do
+		[ "$p" = "$NVMET/ports/$PORT_ID" ] && continue
+		[ ! -L "$p/subsystems/$v" ] || return 0
+	done
+	return 1
 }
 
 nvmet_publish() { # vol host — idempotent
@@ -236,6 +282,9 @@ nvmet_publish() { # vol host — idempotent
 
 nvmet_publish_device() { # shared export path: vol host block-device
 	local v=$1 h=$2 dev=$3 s=$NVMET/subsystems/$(nqn "$1")
+	if nvmet_other_port "$v"; then
+		echo "volctl: $v is exported on a different NVMe port" >&2; return 1
+	fi
 	[ -d "$s" ] || { mkdir "$s" && echo 0 > "$s/attr_allow_any_host"; } || return 1
 	[ -d "$s/namespaces/1" ] || mkdir "$s/namespaces/1" || return 1
 	if [ "$(cat "$s/namespaces/1/enable")" != 1 ]; then
@@ -251,6 +300,12 @@ nvmet_publish_device() { # shared export path: vol host block-device
 nvmet_unpublish() { # vol — idempotent; unlinking from the port tears down live controllers
 	local v=$1 s=$NVMET/subsystems/$(nqn "$1") h
 	[ -d "$s" ] || return 0
+	if nvmet_other_port "$v"; then
+		echo "volctl: $v is exported on a different NVMe port" >&2; return 1
+	fi
+	if published "$v" && ! nvmet_port_matches; then
+		echo "volctl: refusing to unpublish from mismatched NVMe port ID $PORT_ID" >&2; return 1
+	fi
 	rm -f "$NVMET/ports/$PORT_ID/subsystems/$(nqn "$v")" || return 1
 	for h in "$s"/allowed_hosts/*; do
 		if [ -L "$h" ]; then rm -f "$h" || return 1; fi
@@ -368,6 +423,7 @@ cmd_detach() {
 
 cmd_delete() {
 	local v=$1; shift 2>/dev/null; parse_opts "$@"; need_vol "$v"
+	if nvmet_other_port "$v"; then die "$v is exported on a different NVMe port"; fi
 	if [ -n "$(prop "$v" host)" ] || published "$v"; then
 		[ -n "$FORCE" ] || die "$v is attached; detach first or use --force"
 		nvmet_unpublish "$v" || die "cannot unpublish $v"
@@ -619,12 +675,14 @@ cmd_reconcile() {
 		[ -d "$s" ] || continue
 		v=${s##*:}
 		exists "$v" && [ "$(prop "$v" owner)" = "$OWNER" ] || continue
-		held_anywhere "$v" || { nvmet_unpublish "$v"; event "$v" reconcile "removed stale subsystem"; }
+		published "$v" || continue
+		held_anywhere "$v" || { nvmet_unpublish "$v" && event "$v" reconcile "removed stale subsystem" || failed=1; }
 	done
 	[ "$failed" = 0 ]
 }
 
 # ---- main ---------------------------------------------------------------------------
+nvmet_select_port
 cmd=$1; shift 2>/dev/null
 # host-wide maintenance with no pool chosen: once per pool (each run takes the lock itself)
 case "$cmd" in reconcile|reap)

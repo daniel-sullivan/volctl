@@ -51,6 +51,20 @@ ceph_stamp_new() {
 	ceph_store "$v" "$meta"
 }
 
+ceph_newid() {
+	local v
+	v=vol-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+	[ "${#v}" -eq 36 ] && ceph_valid_vol "$v" || return 1
+	printf '%s\n' "$v"
+}
+
+ceph_create_raw() { # VOL RAW_BYTES
+	local v=$1 raw=$2
+	case "$raw" in ''|*[!0-9]*) return 1;; esac
+	[ "$raw" -gt 0 ] && [ $((raw % 1048576)) -eq 0 ] || return 1
+	ceph_rbd create --size "$((raw / 1048576))M" --image-feature layering,exclusive-lock "$(ceph_image "$v")"
+}
+
 ceph_mapped() {
 	local maps
 	maps=$(ceph_rbd device list --device-type krbd --format json) || return 1
@@ -88,9 +102,8 @@ ceph_create() {
 	[ "$size" -gt 0 ] || die "volume size must be positive"
 	ceph_crypto_check || die "encryption key unavailable"
 	raw=$(ceph_crypto_raw_size "$size") || die "cannot size encrypted image"
-	v=vol-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
-	[ "${#v}" -eq 36 ] || die "cannot generate volume id"
-	ceph_rbd create --size "$((raw / 1048576))M" --image-feature layering,exclusive-lock "$(ceph_image "$v")" || die "cannot create RBD image"
+	v=$(ceph_newid) || die "cannot generate volume id"
+	ceph_create_raw "$v" "$raw" || die "cannot create RBD image"
 	if ! { dev=$(ceph_map "$v") && ceph_crypto_format "$v" "$dev" && ceph_unmap "$v" && ceph_stamp_new "$v" "$size"; }; then
 		ceph_unmap "$v" && ceph_rbd rm "$(ceph_image "$v")"
 		die "cannot provision encrypted image $v"
@@ -215,6 +228,18 @@ ceph_dispatch() {
 	. /usr/local/libexec/volctl/ceph-crypto
 	[ -f "$CEPH_CONF/ceph.conf" ] && [ -f "$CEPH_CONF/keyring" ] && [ ! -L "$CEPH_CONF/keyring" ] || die "Ceph credentials unavailable for $POOL"
 	case "$(stat -c '%u:%a' "$CEPH_CONF/keyring")" in 0:400|0:600) ;; *) die "Ceph keyring must be root-only";; esac
+	case "$command" in
+		backup|restore)
+			# A backup reads an immutable snapshot. Restore writes a fresh image
+			# that remains invisible until its final metadata stamp. Neither
+			# stream should hold the shared target lock for its full duration.
+			local lib
+			lib=$(dirname "$0")/volctl-ceph-backup
+			[ -r "$lib" ] || die "cannot load Ceph backup provider"
+			. "$lib"
+			"ceph_$command" "$@"
+			return $?;;
+	esac
 	# Also lock list: creation and its first metadata stamp are separate operations.
 	exec 9>"$LOCK"; flock -w 30 9 || die "another volctl is running"
 	case "$command" in
@@ -224,9 +249,6 @@ ceph_dispatch() {
 		snapshot) ceph_snapshot "$1" "$2" create;;
 		unsnap) ceph_snapshot "$1" "$2" rm;;
 		snaps) ceph_need_vol "$1"; ceph_rbd snap ls "$(ceph_image "$1")";;
-		backup|restore)
-			. "$(dirname "$0")/volctl-ceph-backup" || die "cannot load Ceph backup provider"
-			"ceph_$command" "$@";;
 		*) die "command '$command' not supported by Ceph RBD";;
 	esac
 }

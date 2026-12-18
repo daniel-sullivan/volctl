@@ -188,6 +188,13 @@ unprivileged guest gets an idmapped filesystem, not a key or raw device. The
 target records the attachment durably, and closes the mapping before clearing
 the attachment when a workload unpublishes.
 
+On a credentialed target, `volctl snapshot VOL SNAP` creates an RBD snapshot.
+`volctl backup VOL SNAP` streams a versioned backup containing the LUKS header
+and ciphertext. `volctl restore < backup` verifies the image with the destination
+environment's key and prints a new volume ID; it never writes into an existing
+volume. Select the pool and matching owner through `VOLCTL_SELECT` and
+`VOLCTL_OWNER` when running these host commands directly.
+
 ## License
 
 Apache License 2.0; see [LICENSE](LICENSE).

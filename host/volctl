@@ -26,6 +26,7 @@
 #   volctl snaps VOL                VOL's snapshot names, oldest first
 #   volctl unsnap VOL SNAP          destroy VOL@SNAP
 #   volctl backup VOL SNAP          stream an encrypted Ceph snapshot to stdout
+#   volctl restore < stream        restore an encrypted Ceph backup into a new volume
 #
 # Per host: /etc/volctl.conf may set VOLCTL_POOL and VOLCTL_ADDR (both required), and
 # VOLCTL_POOLS for a host serving several pools (default: VOLCTL_POOL). VOLCTL_SELECT=<pool> in

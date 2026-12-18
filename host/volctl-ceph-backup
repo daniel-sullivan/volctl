@@ -1,0 +1,63 @@
+#!/bin/sh
+# Host-side encrypted Ceph backup helpers. Source this file from the volctl backend.
+# Backups are raw RBD image bytes: LUKS header and ciphertext are preserved verbatim.
+
+ceph_backup() { # VOL SNAP -> raw backup stream on stdout
+	[ "$#" -eq 2 ] || { echo 'ceph_backup: usage: ceph_backup VOL SNAP' >&2; return 2; }
+	local vol=$1 snap=$2 image dev bytes logical
+	case "$snap" in ''|.*|*[!a-zA-Z0-9_.-]*) echo 'ceph_backup: invalid snapshot name' >&2; return 2;; esac
+	ceph_need_vol "$vol" || return
+	ceph_crypto_check || return
+	image=$(ceph_image "$vol") || return
+	[ -n "$image" ] || { echo 'ceph_backup: volume has no RBD image' >&2; return 1; }
+	logical=$(ceph_prop "$vol" size) || return
+	case "$logical" in ''|*[!0-9]*|0) echo 'ceph_backup: invalid logical volume size' >&2; return 1;; esac
+	# Map the immutable snapshot read-only, then emit its complete encrypted block image.
+	dev=$(ceph_rbd device map --read-only --device-type krbd "$image@$snap") || return
+	ceph_is_block_device "$dev" || { ceph_rbd device unmap --device-type krbd "$dev" >/dev/null 2>&1 || :; echo 'ceph_backup: snapshot mapping unavailable' >&2; return 1; }
+	bytes=$(blockdev --getsize64 "$dev") || { ceph_rbd device unmap --device-type krbd "$dev" >/dev/null 2>&1 || :; return 1; }
+	case "$bytes" in ''|*[!0-9]*|0) ceph_rbd device unmap --device-type krbd "$dev" >/dev/null 2>&1 || :; echo 'ceph_backup: invalid snapshot size' >&2; return 1;; esac
+	printf 'VOLCTL-CEPH-RAW-1\n%s\n%s\n' "$logical" "$bytes"
+	# Keep the binary stream on stdout. A short source read yields a short stream,
+	# which restore rejects before publishing the destination image.
+	dd if="$dev" bs=4M iflag=count_bytes count="$bytes" status=none || { ceph_rbd device unmap --device-type krbd "$dev" >/dev/null 2>&1 || :; return 1; }
+	ceph_rbd device unmap --device-type krbd "$dev" || return 1
+}
+
+ceph_restore() { # consume a ceph-backup-v1 stream; prints a newly-created volume ID
+	[ "$#" -eq 0 ] || { echo 'ceph_restore: usage: ceph_restore < backup' >&2; return 2; }
+	local magic logical bytes raw vol dev stats read_bytes extra_bytes
+	ceph_crypto_check || return
+	IFS= read -r magic || { echo 'ceph_restore: missing backup header' >&2; return 1; }
+	IFS= read -r logical || { echo 'ceph_restore: missing logical size' >&2; return 1; }
+	IFS= read -r bytes || { echo 'ceph_restore: missing raw size' >&2; return 1; }
+	[ "$magic" = VOLCTL-CEPH-RAW-1 ] || { echo 'ceph_restore: unsupported backup format' >&2; return 1; }
+	case "$logical:$bytes" in *[!0-9:]*|:*|*:) echo 'ceph_restore: invalid backup sizes' >&2; return 1;; esac
+	[ "$logical" -gt 0 ] && [ "$bytes" -gt 0 ] || { echo 'ceph_restore: invalid backup sizes' >&2; return 1; }
+	raw=$(ceph_crypto_raw_size "$logical") || return
+	[ "$bytes" -eq "$raw" ] || { echo 'ceph_restore: backup size does not match logical size' >&2; return 1; }
+	vol=$(ceph_newid) || { echo 'ceph_restore: cannot generate volume ID' >&2; return 1; }
+	ceph_create_raw "$vol" "$raw" || return 1
+	dev=$(ceph_map "$vol") || { ceph_unmap "$vol" >/dev/null 2>&1 || :; ceph_rbd rm "$(ceph_image "$vol")" >/dev/null 2>&1 || :; return 1; }
+	if ! {
+		ceph_is_block_device "$dev" &&
+		[ "$(blockdev --getsize64 "$dev")" -eq "$bytes" ] &&
+		stats=$(LC_ALL=C dd bs=4M iflag=count_bytes count="$bytes" of="$dev" 2>&1) &&
+		read_bytes=$(printf '%s\n' "$stats" | sed -n 's/^\([0-9][0-9]*\) bytes .*/\1/p' | tail -n 1) &&
+		[ "$read_bytes" = "$bytes" ] &&
+		extra_bytes=$(dd bs=1 count=1 status=none 2>/dev/null | wc -c) &&
+		[ "$extra_bytes" -eq 0 ] &&
+		blockdev --flushbufs "$dev" &&
+		ceph_crypto_verify "$vol" "$dev" >/dev/null
+	}; then
+		ceph_unmap "$vol" >/dev/null 2>&1 || :
+		ceph_rbd rm "$(ceph_image "$vol")" >/dev/null 2>&1 || :
+		echo 'ceph_restore: incomplete or invalid encrypted backup' >&2
+		return 1
+	fi
+	ceph_unmap "$vol" || { ceph_rbd rm "$(ceph_image "$vol")" >/dev/null 2>&1 || :; return 1; }
+	CLASS=persistent LIFECYCLE=persistent NAME= ceph_stamp_new "$vol" "$logical" || { ceph_rbd rm "$(ceph_image "$vol")" >/dev/null 2>&1 || :; return 1; }
+	printf '%s\n' "$vol"
+}
+
+ceph_is_block_device() { [ -b "$1" ]; }

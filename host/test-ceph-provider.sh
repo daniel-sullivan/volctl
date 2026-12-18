@@ -19,6 +19,12 @@ for id in vol- vol-a/b vol-a.. vol-aA -vol-a a; do
 	if ceph_valid_vol "$id"; then die "invalid ID accepted: $id"; fi
 done
 ceph_valid_vol "$v"
+new=$(ceph_newid)
+ceph_valid_vol "$new"
+[ "${#new}" -eq 36 ]
+ceph_rbd() { printf '%s\n' "$*"; }
+[ "$(ceph_create_raw "$v" 17825792)" = "create --size 17M --image-feature layering,exclusive-lock proof/$v" ]
+if ceph_create_raw "$v" 1048577; then die "unaligned RBD size accepted"; fi
 
 # Reject an owner or environment mismatch before touching credentials or RBD.
 for scope in foreign:proof-env proof-owner:foreign; do

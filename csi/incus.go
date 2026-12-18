@@ -75,6 +75,49 @@ func (s *incusService) volumePool(ctx context.Context, r incusRequest) (incusBac
 	}
 	return incusBackend{}, fmt.Errorf("volume not found in pool")
 }
+
+// Legacy CSI unpublish has no pool. Query exact scoped metadata; the
+// probe classifies Ceph without reading or parsing any Ceph credential.
+func (s *incusService) detachPool(ctx context.Context, r incusRequest) (incusRequest, error) {
+	if r.Pool != "" || len(s.backends) == 1 {
+		if r.Pool == "" {
+			for pool := range s.backends {
+				r.Pool = pool
+			}
+		}
+		return r, nil
+	}
+	match, ceph := "", ""
+	cephCount := 0
+	for pool, backend := range s.backends {
+		out, err := s.ops.run(ctx, backend.host, pool, "locate-zfs-attachment", r.Volume, s.node.hostnqn)
+		if err != nil {
+			return r, fmt.Errorf("look up legacy attachment in pool %q: %w", pool, err)
+		}
+		switch strings.TrimSpace(string(out)) {
+		case "ceph":
+			ceph, cephCount = pool, cephCount+1
+		case "missing":
+		case "attached":
+			if match != "" {
+				return r, fmt.Errorf("ambiguous legacy ZFS attachment for %s", r.Volume)
+			}
+			match = pool
+		default:
+			return r, fmt.Errorf("unexpected attachment lookup response for pool %q", pool)
+		}
+	}
+	if match == "" && cephCount == 1 {
+		// Only one possible Ceph pool remains; the existing ownership and
+		// initiator checks in volumePool still have to succeed there.
+		match = ceph
+	}
+	if match == "" {
+		return r, fmt.Errorf("no unique attachment pool for legacy volume %s", r.Volume)
+	}
+	r.Pool = match
+	return r, nil
+}
 func (s *incusService) command(ctx context.Context, args ...string) error {
 	cmd := exec.CommandContext(ctx, "incus", append([]string{"--project", s.project}, args...)...)
 	out, err := cmd.CombinedOutput()
@@ -418,6 +461,10 @@ func (s *incusService) detach(ctx context.Context, r incusRequest) error {
 	}
 	if source == "" && !vm && !bm && subsystemDir(nqnPrefix+r.Volume) == "" {
 		return nil
+	}
+	r, err = s.detachPool(ctx, r)
+	if err != nil {
+		return err
 	}
 	if _, err := s.volumePool(ctx, r); err != nil {
 		return err

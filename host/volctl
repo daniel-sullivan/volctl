@@ -684,6 +684,37 @@ cmd_reconcile() {
 # ---- main ---------------------------------------------------------------------------
 nvmet_select_port
 cmd=$1; shift 2>/dev/null
+# Legacy CSI handles carry no pool. Query metadata without loading Ceph.
+if [ "$cmd" = locate-zfs-attachment ]; then
+	[ -n "$VOLCTL_SELECT" ] && [ "$#" = 2 ] || die "pool, volume and initiator required"
+	case "$1" in vol-[0-9a-f]*) ;; *) die "invalid volume";; esac
+	volume_suffix=$(printf '%s' "$1" | cut -c5-)
+	case "$volume_suffix" in *[!0-9a-f]*) die "invalid volume";; esac
+	if [ -n "$CEPH_SCOPE" ]; then
+		[ "$OWNER:$ENVIRONMENT" = "$CEPH_SCOPE" ] || die "pool is not served for this owner and encryption environment"
+		printf '%s\n' ceph
+	else
+		if name=$(LC_ALL=C zfs list -H -t volume -o name "$VOLROOT/$1" 2>&1); then
+			[ "$name" = "$VOLROOT/$1" ] || die "unexpected ZFS volume lookup result"
+			owner=$(zfs get -H -o value "$P:owner" "$VOLROOT/$1") || die "cannot inspect volume owner"
+			env=$(zfs get -H -o value "$P:environment" "$VOLROOT/$1") || die "cannot inspect volume environment"
+			host=$(zfs get -H -o value "$P:host" "$VOLROOT/$1") || die "cannot inspect volume initiator"
+			state=$(zfs get -H -o value "$P:state" "$VOLROOT/$1") || die "cannot inspect volume state"
+			[ "$env" != - ] || env=
+			if [ "$owner" = "$OWNER" ] && [ "$env" = "$ENVIRONMENT" ] && [ "$host" = "$2" ] && [ "$state" = in-use ]; then
+				printf '%s\n' attached
+			else
+				printf '%s\n' missing
+			fi
+		else
+			case "$name" in
+				"cannot open '$VOLROOT/$1': dataset does not exist") printf '%s\n' missing ;;
+				*) die "cannot inspect exact ZFS volume" ;;
+			esac
+		fi
+	fi
+	exit 0
+fi
 # host-wide maintenance with no pool chosen: once per pool (each run takes the lock itself)
 case "$cmd" in reconcile|reap)
 	if [ -z "${VOLCTL_SELECT:-}" ] && [ "$POOLS" != "${POOLS%% *}" ]; then

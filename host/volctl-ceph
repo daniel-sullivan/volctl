@@ -4,7 +4,20 @@ CEPH_FORMAT=luks2-rbd-v1
 CEPH_STATE_KEY=volctl.state
 CEPH_CONF=$CONF_DIR/ceph/$POOL
 
-ceph_rbd() { rbd --id "$OWNER" --conf "$CEPH_CONF/ceph.conf" --keyring "$CEPH_CONF/keyring" "$@"; }
+ceph_rbd() {
+	local op rc
+	# Ceph client errors can contain decoded keyring input. Never forward raw
+	# stderr to the CSI operation or journal. Preserve operation and status.
+	op=${1:-unknown}
+	case "$op" in list|create|rm|image-meta|device|snap) ;; *) op=unknown;; esac
+	if rbd --id "$OWNER" --conf "$CEPH_CONF/ceph.conf" --keyring "$CEPH_CONF/keyring" "$@" 2>/dev/null; then
+		return 0
+	else
+		rc=$?
+		printf 'rbd %s failed (status %s); client diagnostics suppressed\n' "$op" "$rc" >&2
+		return "$rc"
+	fi
+}
 ceph_image() { printf '%s/%s\n' "$POOL" "$1"; }
 ceph_valid_vol() {
 	case "$1" in vol-*) ;; *) return 1;; esac

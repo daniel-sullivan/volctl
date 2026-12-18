@@ -15,6 +15,15 @@ parse_opts() { JSON=1; }
 v=vol-a1b2c3d4
 host=nqn.2014-08.org.nvmexpress:uuid:node1
 
+# Simulated parser diagnostics contain arbitrary sensitive text; only a fixed
+# operation label and exit status may escape, while success stdout is intact.
+rbd() { printf 'SYNTHETIC_SECRET_SENTINEL\n' >&2; return 17; }
+if err=$(ceph_rbd list 2>&1); then die "failed rbd was accepted"; else rc=$?; fi
+[ "$rc" -eq 17 ]
+[ "$err" = 'rbd list failed (status 17); client diagnostics suppressed' ]
+rbd() { printf 'safe-output\n'; }
+[ "$(ceph_rbd list)" = safe-output ]
+
 for id in vol- vol-a/b vol-a.. vol-aA -vol-a a; do
 	if ceph_valid_vol "$id"; then die "invalid ID accepted: $id"; fi
 done

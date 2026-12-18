@@ -25,6 +25,7 @@
 #   volctl recv VOL [--environment ENV]   receive a migrated (not served) copy
 #   volctl snaps VOL                VOL's snapshot names, oldest first
 #   volctl unsnap VOL SNAP          destroy VOL@SNAP
+#   volctl backup VOL SNAP          stream an encrypted Ceph snapshot to stdout
 #
 # Per host: /etc/volctl.conf may set VOLCTL_POOL and VOLCTL_ADDR (both required), and
 # VOLCTL_POOLS for a host serving several pools (default: VOLCTL_POOL). VOLCTL_SELECT=<pool> in
@@ -639,7 +640,9 @@ case "$cmd" in reconcile|reap)
 esac
 if [ -n "$CEPH_SCOPE" ]; then
 	[ "$OWNER:$ENVIRONMENT" = "$CEPH_SCOPE" ] || die "pool $POOL is not served for this owner and encryption environment"
-	. "$(dirname "$0")/volctl-ceph" || die "cannot load Ceph backend"
+	CEPH_LIB=$(dirname "$0")/volctl-ceph
+	[ -r "$CEPH_LIB" ] || die "cannot load Ceph backend"
+	. "$CEPH_LIB"
 	ceph_dispatch "$cmd" "$@"
 	exit $?
 fi

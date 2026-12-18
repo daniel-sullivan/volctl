@@ -241,7 +241,13 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 	if l == nil || l.v.Host == "" || (node != "" && l.v.Host != node) {
 		return &csi.ControllerUnpublishVolumeResponse{}, nil
 	}
-	if _, err := l.b.run("detach", id); err != nil {
+	args := []string{"detach", id}
+	if l.v.Backend == "ceph" {
+		// Recheck the attachment under the physical target's lock, not only
+		// against this controller's earlier scan.
+		args = append(args, l.v.Host)
+	}
+	if _, err := l.b.run(args...); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	return &csi.ControllerUnpublishVolumeResponse{}, nil

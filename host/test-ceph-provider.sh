@@ -20,6 +20,16 @@ for id in vol- vol-a/b vol-a.. vol-aA -vol-a a; do
 done
 ceph_valid_vol "$v"
 
+# Reject an owner or environment mismatch before touching credentials or RBD.
+for scope in foreign:proof-env proof-owner:foreign; do
+	if out=$(VOLCTL_POOLS="$POOL" VOLCTL_SELECT="$POOL" VOLCTL_ADDR=127.0.0.1 \
+		VOLCTL_CEPH_POOLS="$POOL=$scope" VOLCTL_OWNER="$OWNER" VOLCTL_ENVIRONMENT="$ENVIRONMENT" \
+		"$(dirname "$0")/volctl" list --json 2>&1); then
+		die "mismatched pool scope accepted: $scope"
+	fi
+	case "$out" in *'not served for this owner and encryption environment'*) ;; *) die "$out";; esac
+done
+
 stub_meta() { jq -cn --argjson payload "$1" '{"volctl.state":($payload|tojson)}'; }
 meta=$(jq -cn --arg id "$v" --arg owner "$OWNER" --arg environment "$ENVIRONMENT" --arg format "$CEPH_FORMAT" \
 	--arg host "$host" '{$id,$owner,$environment,$format,$host,state:"in-use",size:123,class:"persistent",name:"test"}')
@@ -53,6 +63,7 @@ if trace=$(ceph_detach "$v" 2>/dev/null); then die "failed unpublish reported su
 [ "$trace" = 'state=detaching
 unpublish' ]
 unpublish_ok=yes
+[ -z "$(ceph_detach "$v" nqn.2014-08.org.nvmexpress:uuid:other)" ]
 [ "$(ceph_detach "$v")" = 'state=detaching
 unpublish
 close

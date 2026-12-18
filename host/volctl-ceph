@@ -100,9 +100,12 @@ ceph_create() {
 }
 
 ceph_publish() {
-	local v=$1 h=$2 dev mapped acl
+	local v=$1 h=$2 dev mapped acl s=$NVMET/subsystems/$(nqn "$1")
 	allow_host "$h"
-	for acl in "$NVMET/subsystems/$(nqn "$v")"/allowed_hosts/*; do
+	if [ -d "$s" ]; then
+		[ "$(cat "$s/attr_allow_any_host")" = 0 ] || return 1
+	fi
+	for acl in "$s"/allowed_hosts/*; do
 		if [ -L "$acl" ] && [ "${acl##*/}" != "$h" ]; then return 1; fi
 	done
 	mapped=$(ceph_map "$v") && dev=$(ceph_crypto_open "$v" "$mapped") && [ -b "$dev" ] || return 1
@@ -129,8 +132,9 @@ ceph_attach() {
 	nqn "$v"
 }
 ceph_detach() {
-	local v=$1 cur
+	local v=$1 cur expected=${2:-}
 	cur=$(ceph_prop "$v" host) || return 1
+	if [ -n "$expected" ] && [ "$cur" != "$expected" ]; then return 0; fi
 	if [ -n "$cur" ]; then ceph_setp "$v" state=detaching || return 1; fi
 	ceph_deactivate "$v" || die "cannot detach $v; attachment retained"
 	ceph_setp "$v" state=available host= attached= detached="$(now)" || return 1

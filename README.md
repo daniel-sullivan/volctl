@@ -27,11 +27,28 @@ PV stay the same; replica counts are never touched. Progress is in the PVC's
 `volctl.yatabe.network/*` annotations and Events. The source copy is kept (state `migrated`,
 never served) for `volctl.yatabe.network/keep-source` (default 168h), then deleted.
 
+## Shared pools and cluster ownership
+
+Start each agent with a stable, unique `--owner=<cluster-id>` (lowercase letters,
+digits and hyphens) and `--environment=<environment>` (empty for plaintext).
+For Incus hosts, `--incus-environment` must match. Multiple clusters may use
+the same pool; each sees and manages only volumes stamped with its owner.
+Configure `/etc/volctl/owners/<owner>` on each storage host with that cluster’s
+exact initiator NQNs, one per line; do not share NQNs between clusters. NQNs
+are identifiers, so isolate the NVMe/TCP network between untrusted clusters.
+
+Direct host commands require `VOLCTL_OWNER` and may select the encryption
+environment with `VOLCTL_ENVIRONMENT`; run reconcile and reap separately for
+each owner and environment. Before upgrading, explicitly stamp every existing
+volume and image with `volctl:owner` after verifying its creating cluster.
+Unstamped data is inaccessible until stamped; never infer ownership from a
+name or an encryption environment. Properties are included in send streams
+and checked on receive; backups must preserve ZFS user properties.
+
 ## Encrypted volumes
 
-Opt in with dedicated ZFS pools, one environment per pool. Do not retrofit a pool that
-still serves legacy plaintext volumes; leave it unconfigured to retain its old behavior.
-For example, in `/etc/volctl.conf` (or as the optional fourth installer argument):
+Agents select an environment independently of the pool. A legacy pool mapping
+remains available to direct commands that do not set `VOLCTL_ENVIRONMENT`:
 
 ```sh
 VOLCTL_ENCRYPTED_POOLS="dev-fast=dev dev-capacity=dev labs-fast=labs"

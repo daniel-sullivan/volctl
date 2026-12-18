@@ -245,6 +245,16 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 }
 
 func (c *controller) ValidateVolumeCapabilities(ctx context.Context, req *csi.ValidateVolumeCapabilitiesRequest) (*csi.ValidateVolumeCapabilitiesResponse, error) {
+	if !validID(req.GetVolumeId()) {
+		return nil, status.Error(codes.InvalidArgument, "invalid volume id")
+	}
+	l, _, err := c.locate(func(v vol) bool { return v.ID == req.GetVolumeId() })
+	if err != nil {
+		return nil, err
+	}
+	if l == nil {
+		return nil, status.Error(codes.NotFound, "volume not found")
+	}
 	if msg := checkCaps(req.GetVolumeCapabilities()); msg != "" {
 		return &csi.ValidateVolumeCapabilitiesResponse{Message: msg}, nil
 	}

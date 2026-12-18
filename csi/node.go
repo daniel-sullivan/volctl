@@ -78,6 +78,9 @@ func (n *node) NodeGetInfo(context.Context, *csi.NodeGetInfoRequest) (*csi.NodeG
 }
 
 func (n *node) NodeGetCapabilities(context.Context, *csi.NodeGetCapabilitiesRequest) (*csi.NodeGetCapabilitiesResponse, error) {
+	if n.incusEndpoint != "" {
+		return &csi.NodeGetCapabilitiesResponse{}, nil
+	}
 	return &csi.NodeGetCapabilitiesResponse{Capabilities: []*csi.NodeServiceCapability{{
 		Type: &csi.NodeServiceCapability_Rpc{Rpc: &csi.NodeServiceCapability_RPC{
 			Type: csi.NodeServiceCapability_RPC_STAGE_UNSTAGE_VOLUME}}}}}, nil
@@ -319,11 +322,24 @@ func (n *node) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVolume
 
 func (n *node) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
 	staging, target := req.GetStagingTargetPath(), req.GetTargetPath()
-	if staging == "" || target == "" {
-		return nil, status.Error(codes.InvalidArgument, "staging and target paths are required")
+	if target == "" || (n.incusEndpoint == "" && staging == "") {
+		return nil, status.Error(codes.InvalidArgument, "target path and, when staging is enabled, staging path are required")
 	}
 	if msg := checkCaps([]*csi.VolumeCapability{req.GetVolumeCapability()}); msg != "" {
 		return nil, status.Error(codes.InvalidArgument, msg)
+	}
+	if n.incusEndpoint != "" {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		id := req.GetVolumeId()
+		if !validID(id) {
+			return nil, status.Error(codes.InvalidArgument, "volume id required")
+		}
+		r := incusRequest{Volume: id, Pool: req.GetPublishContext()["pool"], Guest: n.incusGuest, FSType: req.GetVolumeCapability().GetMount().GetFsType()}
+		if err := incusCall(ctx, n.incusEndpoint, "attach", r); err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		staging = filepath.Join(n.incusRoot, id)
 	}
 	if err := os.MkdirAll(target, 0o750); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
@@ -345,8 +361,26 @@ func (n *node) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpublishVo
 	if req.GetTargetPath() == "" {
 		return nil, status.Error(codes.InvalidArgument, "target path required")
 	}
+	if n.incusEndpoint != "" {
+		if !validID(req.GetVolumeId()) {
+			return nil, status.Error(codes.InvalidArgument, "volume id required")
+		}
+		n.mu.Lock()
+		defer n.mu.Unlock()
+	}
 	if err := mount.CleanupMountPoint(req.GetTargetPath(), n.m, true); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if n.incusEndpoint != "" {
+		refs, err := n.m.GetMountRefs(filepath.Join(n.incusRoot, req.GetVolumeId()))
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		if len(refs) == 0 {
+			if err := n.incusDetach(ctx, req.GetVolumeId()); err != nil {
+				return nil, status.Error(codes.Internal, err.Error())
+			}
+		}
 	}
 	return &csi.NodeUnpublishVolumeResponse{}, nil
 }

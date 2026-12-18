@@ -59,8 +59,8 @@ func TestHostEncryption(t *testing.T) {
 		name, mapping, encryption, mark, want, wantErr string
 		args                                           []string
 	}{
-		{"legacy send", "", "off", "-", "send -Lc pool/vols/vol-abc@base", "", []string{"send", "vol-abc", "base"}},
-		{"raw full", "pool=dev", "aes-256-gcm", "dev", "send -Lc -w pool/vols/vol-abc@base", "", []string{"send", "vol-abc", "base", "--environment", "dev"}},
+		{"legacy send", "", "off", "-", "send -Lc -p pool/vols/vol-abc@base", "", []string{"send", "vol-abc", "base"}},
+		{"raw full", "pool=dev", "aes-256-gcm", "dev", "send -Lc -w -p pool/vols/vol-abc@base", "", []string{"send", "vol-abc", "base", "--environment", "dev"}},
 		{"raw incremental", "pool=dev", "aes-256-gcm", "dev", "send -Lc -w -p -i @base pool/vols/vol-abc@final", "", []string{"send", "vol-abc", "final", "--from", "base", "--props", "--environment", "dev"}},
 		{"wrong destination", "pool=labs", "aes-256-gcm", "dev", "", "does not serve requested", []string{"check-environment", "dev"}},
 		{"no downgrade", "pool=dev", "off", "dev", "", "plaintext dataset", []string{"send", "vol-abc", "base", "--environment", "dev"}},
@@ -74,6 +74,7 @@ case "$1:$5" in
 list:*) exit 0;;
 get:encryption) printf '%s\n' "$TEST_ENCRYPTION";;
 get:volctl:environment) printf '%s\n' "$TEST_ENVIRONMENT";;
+get:volctl:owner) printf '%s\n' "cluster-a";;
 send:*) printf '%s\n' "$*";;
 *) exit 1;;
 esac
@@ -83,7 +84,7 @@ esac
 			}
 			cmd := exec.CommandContext(t.Context(), "../host/volctl", tc.args...)
 			cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "VOLCTL_POOL=pool", "VOLCTL_POOLS=pool", "VOLCTL_SELECT=pool", "VOLCTL_ADDR=127.0.0.1",
-				"VOLCTL_ENCRYPTED_POOLS="+tc.mapping, "TEST_ENCRYPTION="+tc.encryption, "TEST_ENVIRONMENT="+tc.mark)
+				"VOLCTL_OWNER=cluster-a", "VOLCTL_ENCRYPTED_POOLS="+tc.mapping, "TEST_ENCRYPTION="+tc.encryption, "TEST_ENVIRONMENT="+tc.mark)
 			out, err := cmd.CombinedOutput()
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(string(out), tc.wantErr) || strings.Contains(string(out), "send -Lc") {

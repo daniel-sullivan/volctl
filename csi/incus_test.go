@@ -45,6 +45,8 @@ func TestIncusVolumeEnvironmentAndMigration(t *testing.T) {
 	}{
 		{"matching", `[{"id":"vol-ab","environment":"dev","host":"nqn.host","state":"in-use"}]`, true},
 		{"wrong environment", `[{"id":"vol-ab","environment":"labs","host":"nqn.host","state":"in-use"}]`, false},
+		{"Ceph attachment", `[{"id":"vol-ab","environment":"dev","host":"nqn.host","state":"in-use","backend":"ceph"}]`, true},
+		{"Ceph detach fenced", `[{"id":"vol-ab","environment":"dev","host":"nqn.host","state":"detaching","backend":"ceph"}]`, false},
 		{"stale source before live", `[{"id":"vol-ab","environment":"dev","state":"migrated"},{"id":"vol-ab","environment":"dev","host":"nqn.host","state":"in-use"}]`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

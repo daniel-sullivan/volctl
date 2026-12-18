@@ -62,7 +62,9 @@ ceph_map() {
 	local dev
 	dev=$(ceph_mapped "$1") || return 1
 	if [ -z "$dev" ]; then
-		dev=$(ceph_rbd device map --device-type krbd --options exclusive "$(ceph_image "$1")") || return 1
+		# Lock on the initial LUKS header read, not only on writes. A lock held
+		# elsewhere is an error; don't wait forever while holding the host lock.
+		dev=$(ceph_rbd device map --device-type krbd --options exclusive,lock_on_read,lock_timeout=20 "$(ceph_image "$1")") || return 1
 	fi
 	case "$dev" in /dev/rbd[0-9]*) ;; *) return 1;; esac
 	case "${dev#/dev/rbd}" in ''|*[!0-9]*) return 1;; esac
@@ -152,7 +154,7 @@ ceph_delete() {
 ceph_rows() {
 	local imgs ids v meta
 	imgs=$(ceph_rbd list --pool "$POOL" --format json) || return 1
-	ids=$(printf '%s\n' "$imgs" | jq -r '.[]') || return 1
+	ids=$(printf '%s\n' "$imgs" | jq -r 'if type == "array" then .[] else error("invalid RBD image list") end') || return 1
 	for v in $ids; do
 		ceph_valid_vol "$v" || continue
 		meta=$(ceph_load "$v") || return 1
@@ -191,7 +193,7 @@ ceph_reap() {
 		select(.state == "available") |
 		select((.lifecycle == "delete-on-detach" and ((.detached // "") != "" or $t - .created >= $grace)) or
 			(.expires != null and .expires <= $t)) | .id') || return 1
-	for v in $ids; do ceph_delete "$v" || return 1; done
+	for v in $ids; do (ceph_delete "$v") || return 1; done
 }
 ceph_snapshot() {
 	local v=$1 s=$2 action=$3

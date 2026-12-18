@@ -20,7 +20,7 @@ const (
 	stateMigrated = "migrated"
 )
 
-// controller spreads volumes over several volctl backends (one per ZFS pool). A volume id is
+// controller spreads volumes over several volctl backends (one per storage pool). A volume id is
 // unique across them and its live copy may move between them (the migrator), so PVs carry
 // only the id: every call locates the volume afresh, and the node is told where to connect.
 type controller struct {
@@ -212,6 +212,9 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 	}
 	if l == nil {
 		return nil, status.Errorf(codes.NotFound, "no volume %s", id)
+	}
+	if l.v.State == "detaching" {
+		return nil, status.Errorf(codes.FailedPrecondition, "%s is detaching", id)
 	}
 	if l.v.Host != "" && l.v.Host != node {
 		return nil, status.Errorf(codes.FailedPrecondition, "%s is attached to %s", id, l.v.Host)

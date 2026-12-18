@@ -1,0 +1,60 @@
+#!/bin/sh
+# Focused provider contract tests; no devices, secrets or Ceph cluster required.
+set -eu
+POOL=proof
+OWNER=proof-owner
+ENVIRONMENT=proof-env
+CONF_DIR=/unused
+NQN_PREFIX=nqn.2026-12.network.yatabe
+GRACE=600
+. "$(dirname "$0")/volctl-ceph"
+die() { printf '%s\n' "$*" >&2; exit 1; }
+nqn() { printf '%s:%s\n' "$NQN_PREFIX" "$1"; }
+now() { printf '12345\n'; }
+parse_opts() { JSON=1; }
+v=vol-a1b2c3d4
+host=nqn.2014-08.org.nvmexpress:uuid:node1
+
+for id in vol- vol-a/b vol-a.. vol-aA -vol-a a; do
+	if ceph_valid_vol "$id"; then die "invalid ID accepted: $id"; fi
+done
+ceph_valid_vol "$v"
+
+stub_meta() { jq -cn --argjson payload "$1" '{"volctl.state":($payload|tojson)}'; }
+meta=$(jq -cn --arg id "$v" --arg owner "$OWNER" --arg environment "$ENVIRONMENT" --arg format "$CEPH_FORMAT" \
+	--arg host "$host" '{$id,$owner,$environment,$format,$host,state:"in-use",size:123,class:"persistent",name:"test"}')
+[ "$(stub_meta "$meta" | ceph_decode "$v")" = "$meta" ]
+for field in id owner environment format host state; do
+	bad=$(printf '%s\n' "$meta" | jq -c --arg field "$field" '.[$field] = "wrong"')
+	[ -z "$(stub_meta "$bad" | ceph_decode "$v")" ] || die "wrong $field accepted"
+done
+
+# A missing credential/failed cluster call must not look like an empty pool.
+ceph_rbd() { return 1; }
+if ceph_list --json; then die "unavailable cluster looked empty"; fi
+ceph_rbd() {
+	case "$1" in
+		list) printf '["%s"]\n' "$v";;
+		image-meta) stub_meta "$meta";;
+		*) return 1;;
+	esac
+}
+[ "$(ceph_list --json | jq -r '.[0].id')" = "$v" ]
+
+# Record the sequence in stdout; simulated nvmectl failures must retain the fence.
+ceph_prop() { [ "$2" = host ] && printf '%s\n' "$host"; }
+ceph_setp() { shift; printf '%s\n' "$1"; }
+nvmet_unpublish() { printf 'unpublish\n'; [ "$unpublish_ok" = yes ]; }
+ceph_crypto_close() { printf 'close\n'; }
+ceph_unmap() { printf 'unmap\n'; }
+ceph_log() { :; }
+unpublish_ok=no
+if trace=$(ceph_detach "$v" 2>/dev/null); then die "failed unpublish reported success"; fi
+[ "$trace" = 'state=detaching
+unpublish' ]
+unpublish_ok=yes
+[ "$(ceph_detach "$v")" = 'state=detaching
+unpublish
+close
+unmap
+state=available' ]

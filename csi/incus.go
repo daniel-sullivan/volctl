@@ -68,7 +68,7 @@ func (s *incusService) volumePool(ctx context.Context, r incusRequest) (incusBac
 			return incusBackend{}, fmt.Errorf("parse pool volumes: %w", err)
 		}
 		for _, v := range volumes {
-			if v.ID == r.Volume && v.Environment == s.environment && v.Host == s.node.hostnqn && v.State != "migrated" {
+			if v.ID == r.Volume && v.Environment == s.environment && v.Host == s.node.hostnqn && (v.State == "in-use" || v.State == "in-use?") {
 				return b, nil
 			}
 		}

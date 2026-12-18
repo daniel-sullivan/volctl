@@ -164,6 +164,30 @@ VOLCTL_POOL=tank
 VOLCTL_ADDR=192.0.2.10
 ```
 
+## Ceph RBD pools
+
+Volctl can serve an encrypted RBD pool alongside ZFS. Use the same CSI driver,
+StorageClass parameters, and host-side Incus attachment as for ZFS. An RBD pool
+has one physical NVMe/TCP target in the controller's backend map; the PVC can
+move between workload hosts without moving data between storage pools.
+
+On the target, add the pool name to the space-separated `VOLCTL_POOLS` and set
+`VOLCTL_CEPH_POOLS="pool=owner:environment"` in `/etc/volctl.conf`. For each such
+pool, install the Ceph client config and owner-only CephX keyring at
+`/etc/volctl/ceph/<pool>/ceph.conf` and `/etc/volctl/ceph/<pool>/keyring`. The
+client ID is the volctl owner, and the CephX caps must be scoped to the pool.
+Install `volctl-ceph` alongside `volctl`, the Ceph encryption hooks at
+`/usr/local/libexec/volctl/ceph-crypto`, and make RBD, krbd, jq and cryptsetup
+available on the physical target. Use the existing owner and environment host
+NQN allowlists, with both containing every authorized workload node's NQN.
+
+Configure the pool in CSI as `pool=host@ip`, with `parameters.pool` and
+`parameters.environment` set on its StorageClass. Volctl opens the encrypted
+image only on the target and exports its logical device over NVMe/TCP; the
+unprivileged guest gets an idmapped filesystem, not a key or raw device. The
+target records the attachment durably, and closes the mapping before clearing
+the attachment when a workload unpublishes.
+
 ## License
 
 Apache License 2.0; see [LICENSE](LICENSE).

@@ -37,6 +37,7 @@ var agentAllowed = map[string]bool{
 
 type agent struct {
 	host        string
+	owner       string
 	environment string   // nonempty for an environment-scoped physical host agent
 	volctl      []string // command prefix, e.g. nsenter -t 1 -m -- /usr/sbin/volctl
 	listen      string   // stream listener ip:port
@@ -167,7 +168,7 @@ func (a *agent) execute(ctx context.Context, o *unstructured.Unstructured) {
 			return
 		}
 		check := exec.CommandContext(ctx, a.volctl[0], append(append([]string{}, a.volctl[1:]...), "check-environment", a.environment)...)
-		check.Env = append(os.Environ(), "VOLCTL_SELECT="+pool)
+		check.Env = append(os.Environ(), "VOLCTL_SELECT="+pool, "VOLCTL_OWNER="+a.owner, "VOLCTL_ENVIRONMENT="+a.environment)
 		if out, err := check.CombinedOutput(); err != nil {
 			a.finish(ctx, o, "", fmt.Errorf("environment check: %s: %w", strings.TrimSpace(string(out)), err), 0)
 			return
@@ -201,9 +202,7 @@ func (a *agent) execute(ctx context.Context, o *unstructured.Unstructured) {
 		return
 	}
 	cmd := exec.CommandContext(ctx, a.volctl[0], append(append([]string{}, a.volctl[1:]...), args...)...)
-	if pool != "" { // volctl checks it against the host's VOLCTL_POOLS
-		cmd.Env = append(os.Environ(), "VOLCTL_SELECT="+pool)
-	}
+	cmd.Env = append(os.Environ(), "VOLCTL_SELECT="+pool, "VOLCTL_OWNER="+a.owner, "VOLCTL_ENVIRONMENT="+a.environment)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	switch mode {

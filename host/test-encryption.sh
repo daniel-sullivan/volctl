@@ -22,11 +22,13 @@ cleanup() {
 }
 trap cleanup EXIT
 export VOLCTL_POOL="$src" VOLCTL_POOLS="$src $dst" VOLCTL_ADDR=127.0.0.1 VOLCTL_CONFIG_DIR=$tmp/config
+export VOLCTL_OWNER=dev
 export VOLCTL_ENCRYPTED_POOLS="$src=dev $dst=dev"
-install -d -m 0700 "$VOLCTL_CONFIG_DIR/keys" "$VOLCTL_CONFIG_DIR/hosts"
+install -d -m 0700 "$VOLCTL_CONFIG_DIR/keys" "$VOLCTL_CONFIG_DIR/hosts" "$VOLCTL_CONFIG_DIR/owners"
 umask 077
 dd if=/dev/urandom of="$VOLCTL_CONFIG_DIR/keys/dev.key" bs=32 count=1 status=none
 printf '%s\n' nqn.2014-08.org.nvmexpress:uuid:dev > "$VOLCTL_CONFIG_DIR/hosts/dev"
+printf '%s\n' nqn.2014-08.org.nvmexpress:uuid:dev nqn.2014-08.org.nvmexpress:uuid:labs > "$VOLCTL_CONFIG_DIR/owners/dev"
 key=file://$VOLCTL_CONFIG_DIR/keys/dev.key
 source_cmd() { VOLCTL_SELECT=$src "$volctl" "$@"; }
 dest_cmd() { VOLCTL_SELECT=$dst "$volctl" "$@"; }
@@ -67,6 +69,7 @@ dd if="$tmp/base" of="$sdev" bs=16K count=1 conv=fsync status=none
 source_cmd snapshot "$v" base
 source_cmd send "$v" base --environment dev > "$tmp/stream"
 dest_cmd recv "$v" --environment dev < "$tmp/stream"
+[ "$(zprop volctl:owner "$dst/vols/$v")" = dev ]
 dest_cmd check-received "$v" dev
 [ "$(zprop encryptionroot "$dst/vols/$v")" = "$dst/vols/$v" ]
 [ "$(zprop keylocation "$dst/vols/$v")" = "$key" ]

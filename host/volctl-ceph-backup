@@ -1,0 +1,52 @@
+#!/bin/sh
+# Host-side encrypted Ceph backup helpers. Source this file from the volctl backend.
+# Backups are raw RBD image bytes: LUKS header and ciphertext are preserved verbatim.
+
+ceph_backup() { # VOL SNAP -> raw backup stream on stdout
+	[ "$#" -eq 2 ] || { echo 'ceph_backup: usage: ceph_backup VOL SNAP' >&2; return 2; }
+	local vol=$1 snap=$2 image
+	case "$snap" in ''|.*|*[!a-zA-Z0-9_.-]*) echo 'ceph_backup: invalid snapshot name' >&2; return 2;; esac
+	ceph_need_vol "$vol" || return
+	ceph_crypto_check "$vol" || return
+	image=$(ceph_image "$vol") || return
+	[ -n "$image" ] || { echo 'ceph_backup: volume has no RBD image' >&2; return 1; }
+	# Export an existing immutable snapshot; do not mutate the volume or its snapshot set.
+	ceph_rbd export "$image@$snap" -
+}
+
+ceph_restore() { # VOL, consume raw backup stream on stdin into the existing image
+	[ "$#" -eq 1 ] || { echo 'ceph_restore: usage: ceph_restore VOL' >&2; return 2; }
+	local vol=$1 dev bytes stats read_bytes extra_bytes
+	ceph_need_vol "$vol" || return
+	ceph_crypto_check "$vol" || return
+	dev=$(ceph_map "$vol") || return
+	[ -n "$dev" ] || { ceph_unmap "$vol" >/dev/null 2>&1 || :; echo 'ceph_restore: mapped device unavailable' >&2; return 1; }
+	bytes=$(blockdev --getsize64 "$dev") || { ceph_unmap "$vol" >/dev/null 2>&1 || :; return 1; }
+	case "$bytes" in ''|*[!0-9]*|0) ceph_unmap "$vol" >/dev/null 2>&1 || :; echo 'ceph_restore: invalid mapped image size' >&2; return 1;; esac
+	# GNU dd's byte-count mode writes no more than the exact device size, even when
+	# the size is not a multiple of the transfer block. The stream is never staged.
+	stats=$(LC_ALL=C dd bs=4M iflag=count_bytes count="$bytes" of="$dev" 2>&1) || {
+		ceph_unmap "$vol" >/dev/null 2>&1 || :
+		return 1
+	}
+	read_bytes=$(printf '%s\n' "$stats" | sed -n 's/^\([0-9][0-9]*\) bytes .*/\1/p' | tail -n 1)
+	[ "$read_bytes" = "$bytes" ] || { ceph_unmap "$vol" >/dev/null 2>&1 || :; echo 'ceph_restore: backup size does not match volume' >&2; return 1; }
+	# No trailing bytes are accepted; consuming one byte is safe because stdin is a
+	# one-shot backup stream. Count bytes rather than command-substituting the byte
+	# itself, which could be NUL and disappear during shell substitution.
+	extra_bytes=$(dd bs=1 count=1 status=none 2>/dev/null | wc -c) || {
+		ceph_unmap "$vol" >/dev/null 2>&1 || :
+		return 1
+	}
+	if [ "$extra_bytes" -ne 0 ]; then
+		ceph_unmap "$vol" >/dev/null 2>&1 || :
+		echo 'ceph_restore: backup is larger than volume' >&2
+		return 1
+	fi
+	blockdev --flushbufs "$dev" || { ceph_unmap "$vol" >/dev/null 2>&1 || :; return 1; }
+	if ! ceph_crypto_verify "$vol" "$dev" >/dev/null; then
+		ceph_unmap "$vol" >/dev/null 2>&1 || :
+		return 1
+	fi
+	ceph_unmap "$vol"
+}

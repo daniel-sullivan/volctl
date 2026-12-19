@@ -178,7 +178,7 @@ VOLCTL_ADDR=192.0.2.10
 
 Volctl can serve an encrypted RBD pool alongside ZFS. Use the same CSI driver,
 StorageClass parameters, and host-side Incus attachment as for ZFS. An RBD pool
-has one physical NVMe/TCP target in the controller's backend map; the PVC can
+can have multiple physical NVMe/TCP targets in the controller's backend map; the PVC can
 move between workload hosts without moving data between storage pools.
 
 On the target, add the pool name to the space-separated `VOLCTL_POOLS` and set
@@ -191,12 +191,12 @@ Install `volctl-ceph` alongside `volctl`, the Ceph encryption hooks at
 available on the physical target. Use the existing owner and environment host
 NQN allowlists, with both containing every authorized workload node's NQN.
 
-Configure the pool in CSI as `pool=host@ip`, with `parameters.pool` and
+Configure the pool in CSI as `pool=host@ip` entries, one per host, with `parameters.pool` and
 `parameters.environment` set on its StorageClass. Volctl opens the encrypted
 image only on the target and exports its logical device over NVMe/TCP; the
 unprivileged guest gets an idmapped filesystem, not a key or raw device. The
-target records the attachment durably, and closes the mapping before clearing
-the attachment when a workload unpublishes.
+controller records the serving host in Kubernetes VolumeAttachment metadata;
+unpublishing removes the export and closes the mapping on that host.
 
 On a credentialed target, `volctl snapshot VOL SNAP` creates an RBD snapshot.
 `volctl backup VOL SNAP` streams a versioned backup containing the LUKS header

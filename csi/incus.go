@@ -25,7 +25,10 @@ import (
 	mount "k8s.io/mount-utils"
 )
 
-type incusRequest struct{ Volume, Pool, Guest, FSType string }
+type incusRequest struct {
+	Volume, Pool, Guest, FSType string
+	MountFlags                  []string
+}
 type incusBackend struct{ host, target string }
 type incusService struct {
 	environment, project, root, guestRoot, expose string
@@ -52,7 +55,36 @@ func (s *incusService) validate(r incusRequest) error {
 	if r.FSType != "" && r.FSType != "ext4" {
 		return fmt.Errorf("unsupported filesystem %q", r.FSType)
 	}
+	if _, err := incusMountOptions(r.MountFlags); err != nil {
+		return err
+	}
 	return nil
+}
+
+// Incus volumes default to nodev; a StorageClass can opt its volume into dev.
+func incusMountOptions(flags []string) ([]string, error) {
+	dev := false
+	for _, flag := range flags {
+		switch flag {
+		case "dev":
+			dev = true
+		case "nodev":
+			if dev {
+				return nil, fmt.Errorf("conflicting device mount flags")
+			}
+		default:
+			return nil, fmt.Errorf("unsupported Incus mount flag %q", flag)
+		}
+	}
+	if dev {
+		for _, flag := range flags {
+			if flag == "nodev" {
+				return nil, fmt.Errorf("conflicting device mount flags")
+			}
+		}
+		return []string{"nosuid", "dev"}, nil
+	}
+	return []string{"nosuid", "nodev"}, nil
 }
 func (s *incusService) volumePool(ctx context.Context, r incusRequest) (incusBackend, error) {
 	for pool, b := range s.backends {
@@ -249,7 +281,7 @@ type attachmentOps struct {
 	connect      func(string, string) (string, error)
 	disconnect   func(string) error
 	cap          func(string, string) error
-	mountBacking func(string, string, string) error
+	mountBacking func(string, string, string, []string) error
 	mapView      func(context.Context, string, string, idMap, idMap) error
 	device       func(context.Context, ...string) error
 }
@@ -270,8 +302,8 @@ func (s *incusService) attachmentOps() attachmentOps {
 		prepare:   func(p string) error { return os.MkdirAll(p, 0750) },
 		unmount:   func(p string) error { return mount.CleanupMountPoint(p, s.node.m, true) },
 		connected: func(q string) bool { return subsystemDir(q) != "" }, connect: s.node.connect, disconnect: s.node.disconnect, cap: capIO,
-		mountBacking: func(dev, path, fs string) error {
-			return s.node.m.FormatAndMount(dev, path, fs, []string{"nosuid", "nodev"})
+		mountBacking: func(dev, path, fs string, flags []string) error {
+			return s.node.m.FormatAndMount(dev, path, fs, flags)
 		},
 		mapView: func(ctx context.Context, backing, view string, uid, gid idMap) error {
 			cmd := exec.CommandContext(ctx, "mount", "--bind", "--map-users", fmt.Sprintf("0:%d:%d", uid.base, uid.count), "--map-groups", fmt.Sprintf("0:%d:%d", gid.base, gid.count), backing, view)
@@ -389,7 +421,11 @@ func (s *incusService) attach(ctx context.Context, r incusRequest) (retErr error
 	if fs == "" {
 		fs = "ext4"
 	}
-	if err := o.mountBacking(dev, backing, fs); err != nil {
+	flags, err := incusMountOptions(r.MountFlags)
+	if err != nil {
+		return err
+	}
+	if err := o.mountBacking(dev, backing, fs, flags); err != nil {
 		mounted, checkErr := o.mounted(backing)
 		if checkErr != nil {
 			connected = false
@@ -606,7 +642,7 @@ func incusCall(ctx context.Context, endpoint, action string, r incusRequest) err
 	return nil
 }
 func (n *node) incusStage(ctx context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
-	r := incusRequest{Volume: req.GetVolumeId(), Pool: req.GetPublishContext()["pool"], Guest: n.incusGuest, FSType: req.GetVolumeCapability().GetMount().GetFsType()}
+	r := incusRequest{Volume: req.GetVolumeId(), Pool: req.GetPublishContext()["pool"], Guest: n.incusGuest, FSType: req.GetVolumeCapability().GetMount().GetFsType(), MountFlags: req.GetVolumeCapability().GetMount().GetMountFlags()}
 	if err := incusCall(ctx, n.incusEndpoint, "attach", r); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}

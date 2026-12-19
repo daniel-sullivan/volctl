@@ -259,7 +259,7 @@ func TestAttachRecoveryStateMachine(t *testing.T) {
 					return nil
 				},
 				connected: func(string) bool { return false }, connect: func(string, string) (string, error) { return "/dev/test", step("connect") }, disconnect: func(string) error { return step("disconnect") }, cap: func(string, string) error { return step("cap") },
-				mountBacking: func(_, p, _ string) error {
+				mountBacking: func(_, p, _ string, _ []string) error {
 					if err := step("mount"); err != nil {
 						return err
 					}
@@ -293,6 +293,29 @@ func TestAttachRecoveryStateMachine(t *testing.T) {
 			}
 			if got := strings.Join(calls, ","); got != strings.Join(tc.want, ",") {
 				t.Fatalf("calls %s want %s", got, strings.Join(tc.want, ","))
+			}
+		})
+	}
+}
+
+func TestIncusMountOptions(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		flags, want []string
+		wantErr     bool
+	}{
+		{name: "ordinary volume", want: []string{"nosuid", "nodev"}},
+		{name: "explicit nodev", flags: []string{"nodev"}, want: []string{"nosuid", "nodev"}},
+		{name: "docker scratch", flags: []string{"dev"}, want: []string{"nosuid", "dev"}},
+		{name: "conflicting", flags: []string{"nodev", "dev"}, wantErr: true},
+		{name: "unknown", flags: []string{"suid"}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := incusMountOptions(tc.flags)
+			if (err != nil) != tc.wantErr || strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("got %v, err %v; want %v, error %v", got, err, tc.want, tc.wantErr)
 			}
 		})
 	}

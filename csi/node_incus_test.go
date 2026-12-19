@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -28,13 +29,20 @@ func TestIncusPublishAndUnpublish(t *testing.T) {
 			fake := mount.NewFakeMounter([]mount.MountPoint{{Device: "/dev/test", Path: source}})
 			var mu sync.Mutex
 			var calls []string
+			var requests []incusRequest
 			listener, err := net.Listen("unix", filepath.Join(root, "host.sock"))
 			if err != nil {
 				t.Fatal(err)
 			}
 			server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request incusRequest
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
 				mu.Lock()
 				calls = append(calls, r.URL.Path)
+				requests = append(requests, request)
 				mu.Unlock()
 				w.WriteHeader(http.StatusNoContent)
 			})}
@@ -45,7 +53,7 @@ func TestIncusPublishAndUnpublish(t *testing.T) {
 			if err != nil || len(caps.GetCapabilities()) != 0 {
 				t.Fatalf("Incus capabilities: %v, %v", caps, err)
 			}
-			capability := &csi.VolumeCapability{AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}}, AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER}}
+			capability := &csi.VolumeCapability{AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{MountFlags: []string{"dev"}}}, AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER}}
 			for i := range tc.consumers {
 				target := filepath.Join(root, string(rune('a'+i)))
 				_, err = n.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{VolumeId: "vol-ab", TargetPath: target, VolumeCapability: capability, PublishContext: map[string]string{"pool": "dev"}})
@@ -53,6 +61,11 @@ func TestIncusPublishAndUnpublish(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			mu.Lock()
+			if len(requests) != tc.consumers || len(requests[0].MountFlags) != 1 || requests[0].MountFlags[0] != "dev" {
+				t.Errorf("attach requests did not preserve mount flags: %+v", requests)
+			}
+			mu.Unlock()
 			for i := range tc.consumers {
 				target := filepath.Join(root, string(rune('a'+i)))
 				_, err = n.NodeUnpublishVolume(context.Background(), &csi.NodeUnpublishVolumeRequest{VolumeId: "vol-ab", TargetPath: target})

@@ -1,5 +1,5 @@
 # Sourced by volctl; shares its host lock and NVMe/TCP export code.
-# A pool has one physical target. Workload nodes don't need CephX or LUKS keys.
+# Physical targets serve the pool; workload nodes don't need CephX or LUKS keys.
 CEPH_FORMAT=luks2-rbd-v1
 CEPH_STATE_KEY=volctl.state
 CEPH_CONF=$CONF_DIR/ceph/$POOL
@@ -129,7 +129,7 @@ ceph_create() {
 }
 
 ceph_publish() {
-	local v=$1 h=$2 dev mapped acl s=$NVMET/subsystems/$(nqn "$1")
+	local v=$1 h=$2 dev mapped before mapper had_mapper= acl new_export= s=$NVMET/subsystems/$(nqn "$1")
 	allow_host "$h"
 	if [ -d "$s" ]; then
 		[ "$(cat "$s/attr_allow_any_host")" = 0 ] || return 1
@@ -137,9 +137,17 @@ ceph_publish() {
 	for acl in "$s"/allowed_hosts/*; do
 		if [ -L "$acl" ] && [ "${acl##*/}" != "$h" ]; then return 1; fi
 	done
-	mapped=$(ceph_map "$v") && dev=$(ceph_crypto_open "$v" "$mapped") && [ -b "$dev" ] || return 1
-	nvmet_up
-	nvmet_publish_device "$v" "$h" "$dev"
+	before=$(ceph_mapped "$v") || return 1
+	mapper=$(_ceph_crypto_mapper "$v") || return 1
+	[ ! -b "/dev/mapper/$mapper" ] || had_mapper=1
+	[ -d "$s" ] || new_export=1
+	if mapped=$(ceph_map "$v") && dev=$(ceph_crypto_open "$v" "$mapped") && [ -b "$dev" ] &&
+		(nvmet_up) && nvmet_publish_device "$v" "$h" "$dev"; then return 0; fi
+	# Only tear down resources created by this attempt.
+	if [ -n "$new_export" ]; then nvmet_unpublish "$v" || return 1; fi
+	if [ -z "$had_mapper" ]; then ceph_crypto_close "$v" || return 1; fi
+	if [ -z "$before" ]; then ceph_unmap "$v" || return 1; fi
+	return 1
 }
 ceph_deactivate() { nvmet_unpublish "$1" && ceph_crypto_close "$1" && ceph_unmap "$1"; }
 ceph_attach() {

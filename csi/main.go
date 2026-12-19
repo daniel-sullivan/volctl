@@ -129,7 +129,7 @@ func main() {
 	case "controller":
 		kc := kubeClients()
 		ops := &opClient{dc: kc.dyn}
-		c := &controller{backends: map[string]*volctl{}, servers: map[string]map[string]*volctl{}, defaultPool: *defaultPool, nodeServer: nodeServerResolver(kc.cs, *nodeHostLabel)}
+		c := &controller{backends: map[string]*volctl{}, servers: map[string]map[string]*volctl{}, defaultPool: *defaultPool, nodeServer: nodeServerResolver(kc.cs, *nodeHostLabel), kube: kc.cs}
 		for _, kv := range strings.Split(*backends, ",") {
 			pool, rest, ok := strings.Cut(strings.TrimSpace(kv), "=")
 			node, ip, ok2 := strings.Cut(rest, "@")

@@ -87,8 +87,7 @@ func (s *incusService) detachPool(ctx context.Context, r incusRequest) (incusReq
 		}
 		return r, nil
 	}
-	match, ceph := "", ""
-	cephCount := 0
+	match := ""
 	for pool, backend := range s.backends {
 		out, err := s.ops.run(ctx, backend.host, pool, "locate-zfs-attachment", r.Volume, s.node.hostnqn)
 		if err != nil {
@@ -96,7 +95,22 @@ func (s *incusService) detachPool(ctx context.Context, r incusRequest) (incusReq
 		}
 		switch strings.TrimSpace(string(out)) {
 		case "ceph":
-			ceph, cephCount = pool, cephCount+1
+			out, err := s.ops.run(ctx, backend.host, pool, "list", "--json")
+			if err != nil {
+				return r, fmt.Errorf("list Ceph pool %q: %w", pool, err)
+			}
+			var volumes []vol
+			if err := json.Unmarshal([]byte(out), &volumes); err != nil {
+				return r, err
+			}
+			for _, v := range volumes {
+				if v.ID == r.Volume && v.Environment == s.environment && v.Host == s.node.hostnqn && (v.State == "in-use" || v.State == "in-use?") {
+					if match != "" {
+						return r, fmt.Errorf("ambiguous attachment for %s", r.Volume)
+					}
+					match = pool
+				}
+			}
 		case "missing":
 		case "attached":
 			if match != "" {
@@ -106,11 +120,6 @@ func (s *incusService) detachPool(ctx context.Context, r incusRequest) (incusReq
 		default:
 			return r, fmt.Errorf("unexpected attachment lookup response for pool %q", pool)
 		}
-	}
-	if match == "" && cephCount == 1 {
-		// Only one possible Ceph pool remains; the existing ownership and
-		// initiator checks in volumePool still have to succeed there.
-		match = ceph
 	}
 	if match == "" {
 		return r, fmt.Errorf("no unique attachment pool for legacy volume %s", r.Volume)

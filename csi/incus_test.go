@@ -86,27 +86,39 @@ func TestLegacyDetachProbesMetadataBeforeSelectingPool(t *testing.T) {
 		responses map[string]string
 		want      string
 	}{
-		{"broken Ceph must not be listed", map[string]string{"ceph": "ceph", "zfs": "attached"}, "zfs"},
+		{"Ceph and ZFS", map[string]string{"ceph": "ceph", "zfs": "attached"}, "zfs"},
 		{"duplicate ZFS refuses", map[string]string{"first": "attached", "second": "attached"}, ""},
 		{"no match refuses", map[string]string{"first": "missing", "second": "missing"}, ""},
-		{"sole Ceph fallback", map[string]string{"ceph": "ceph", "zfs": "missing"}, "ceph"},
+		{"no attached Ceph", map[string]string{"ceph": "ceph", "zfs": "missing"}, ""},
+		{"two Ceph pools one attached", map[string]string{"a": "ceph", "b": "ceph-attached"}, "b"},
 		{"ambiguous Ceph refuses", map[string]string{"a": "ceph", "b": "ceph"}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dc := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
-			var pool string
+			var pool, operation string
 			dc.PrependReactor("create", "volctloperations", func(a ktesting.Action) (bool, runtime.Object, error) {
 				o := a.(ktesting.CreateAction).GetObject().(*unstructured.Unstructured).DeepCopy()
 				pool, _, _ = unstructured.NestedString(o.Object, "spec", "pool")
 				args, _, _ := unstructured.NestedStringSlice(o.Object, "spec", "args")
-				if strings.Join(args, " ") != "locate-zfs-attachment vol-ab nqn.host" {
+				operation = strings.Join(args, " ")
+				if operation != "locate-zfs-attachment vol-ab nqn.host" && operation != "list --json" {
 					t.Fatalf("unexpected route probe %v", args)
 				}
 				o.SetName("operation")
 				return true, o, nil
 			})
 			dc.PrependReactor("get", "volctloperations", func(a ktesting.Action) (bool, runtime.Object, error) {
-				return true, &unstructured.Unstructured{Object: map[string]any{"metadata": map[string]any{"name": "operation"}, "status": map[string]any{"phase": phaseDone, "output": tc.responses[pool]}}}, nil
+				output := tc.responses[pool]
+				if output == "ceph-attached" {
+					output = "ceph"
+				}
+				if operation == "list --json" {
+					output = "[]"
+					if tc.responses[pool] == "ceph-attached" {
+						output = `[{"id":"vol-ab","host":"nqn.host","state":"in-use"}]`
+					}
+				}
+				return true, &unstructured.Unstructured{Object: map[string]any{"metadata": map[string]any{"name": "operation"}, "status": map[string]any{"phase": phaseDone, "output": output}}}, nil
 			})
 			backends := make(map[string]incusBackend)
 			for key := range tc.responses {

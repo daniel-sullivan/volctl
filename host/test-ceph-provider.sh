@@ -84,3 +84,22 @@ unpublish_ok=yes
 [ "$(ceph_detach "$v" "$host")" = 'unpublish
 close
 unmap' ]
+
+# Failure releases only the mapping acquired by this attempt.
+allow_host() { :; }
+_ceph_crypto_mapper() { printf '%s\n' test-missing-mapper; }
+ceph_mapped() { printf '%s\n' "$prior_map"; }
+ceph_map() { printf '%s\n' /dev/rbd1; }
+ceph_crypto_open() { return 1; }
+nvmet_unpublish() { printf '%s\n' unpublish; }
+ceph_crypto_close() { printf '%s\n' close; }
+ceph_unmap() { printf '%s\n' unmap; }
+prior_map=
+if trace=$(ceph_publish "$v" "$host"); then die "failed open accepted"; fi
+[ "$trace" = 'unpublish
+close
+unmap' ] || die "wrong cleanup: $trace"
+prior_map=/dev/rbd1
+if trace=$(ceph_publish "$v" "$host"); then die "failed open accepted"; fi
+[ "$trace" = 'unpublish
+close' ] || die "pre-existing mapping was removed: $trace"

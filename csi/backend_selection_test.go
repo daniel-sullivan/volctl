@@ -2,13 +2,20 @@ package main
 
 import (
 	"context"
+	csi "github.com/container-storage-interface/spec/lib/go/csi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 )
 
 func TestNodeServerResolver(t *testing.T) {
@@ -36,5 +43,50 @@ func TestNodeServerResolver(t *testing.T) {
 				t.Fatalf("got %q, error %v; want %q, failure %v", got, err, tc.want, tc.fail)
 			}
 		})
+	}
+}
+
+func TestEmptyZFSRejectsMultipleAgents(t *testing.T) {
+	dc := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	var args string
+	dc.PrependReactor("create", "volctloperations", func(a ktesting.Action) (bool, runtime.Object, error) {
+		o := a.(ktesting.CreateAction).GetObject().(*unstructured.Unstructured).DeepCopy()
+		v, _, _ := unstructured.NestedStringSlice(o.Object, "spec", "args")
+		args = strings.Join(v, " ")
+		o.SetName("op")
+		return true, o, nil
+	})
+	dc.PrependReactor("get", "volctloperations", func(a ktesting.Action) (bool, runtime.Object, error) {
+		out := "[]"
+		if strings.HasPrefix(args, "locate-zfs-attachment") {
+			out = "missing"
+		}
+		return true, &unstructured.Unstructured{Object: map[string]any{"metadata": map[string]any{"name": "op"}, "status": map[string]any{"phase": phaseDone, "output": out}}}, nil
+	})
+	b := &volctl{name: "pool", node: "a", ops: &opClient{dc: dc}}
+	c := &controller{defaultPool: "pool", backends: map[string]*volctl{"pool": b}, servers: map[string]map[string]*volctl{"pool": {"a": b, "b": b}}}
+	_, err := c.CreateVolume(context.Background(), &csi.CreateVolumeRequest{Name: "test", VolumeCapabilities: []*csi.VolumeCapability{{AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}}, AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER}}}})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("expected rejection, got %v", err)
+	}
+}
+
+func TestServingHostPersistsAcrossLabelChanges(t *testing.T) {
+	pvName := "pv"
+	client := fake.NewSimpleClientset(
+		&corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: pvName}, Spec: corev1.PersistentVolumeSpec{PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{Driver: driverName, VolumeHandle: "vol-ab"}}}},
+		&storagev1.VolumeAttachment{ObjectMeta: metav1.ObjectMeta{Name: "va"}, Spec: storagev1.VolumeAttachmentSpec{Attacher: driverName, Source: storagev1.VolumeAttachmentSource{PersistentVolumeName: &pvName}}},
+	)
+	c := &controller{kube: client}
+	ctx := context.Background()
+	if got, err := c.saveServingHost(ctx, "vol-ab", "host-a"); err != nil || got != "host-a" {
+		t.Fatalf("first save: %s %v", got, err)
+	}
+	if got, err := c.saveServingHost(ctx, "vol-ab", "host-b"); err != nil || got != "host-a" {
+		t.Fatalf("retry: %s %v", got, err)
+	}
+	_, got, err := c.attachment(ctx, "vol-ab")
+	if err != nil || got != "host-a" {
+		t.Fatalf("detach lookup: %s %v", got, err)
 	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"os"
 
@@ -55,3 +56,40 @@ func nodeIP(kc *kube, name string) string {
 }
 
 func everything() labels.Selector { return labels.Everything() }
+
+// nodeServerResolver maps the CSI node identity to the physical agent recorded
+// on its Kubernetes Node. Ambiguous or missing identities fail closed.
+func nodeServerResolver(cs kubernetes.Interface, label string) func(context.Context, string) (string, error) {
+	return func(ctx context.Context, id string) (string, error) {
+		if label == "" {
+			return "", fmt.Errorf("node host label is not configured")
+		}
+		list, err := cs.StorageV1().CSINodes().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return "", fmt.Errorf("list CSI nodes: %w", err)
+		}
+		name := ""
+		for _, n := range list.Items {
+			for _, d := range n.Spec.Drivers {
+				if d.Name == driverName && d.NodeID == id {
+					if name != "" {
+						return "", fmt.Errorf("node identity %s is ambiguous", id)
+					}
+					name = n.Name
+				}
+			}
+		}
+		if name == "" {
+			return "", fmt.Errorf("node identity %s is not registered", id)
+		}
+		n, err := cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return "", fmt.Errorf("get node %s: %w", name, err)
+		}
+		host := n.Labels[label]
+		if host == "" || !argOK.MatchString(host) {
+			return "", fmt.Errorf("node %s has no valid %s label", name, label)
+		}
+		return host, nil
+	}
+}

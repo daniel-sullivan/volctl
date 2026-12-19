@@ -26,6 +26,8 @@ const (
 type controller struct {
 	csi.UnimplementedControllerServer
 	backends    map[string]*volctl
+	servers     map[string]map[string]*volctl // pool -> physical agent -> backend
+	nodeServer  func(context.Context, string) (string, error)
 	order       []string // backend names, stable iteration order
 	defaultPool string
 	mu          sync.Mutex // volctl locks per host; this keeps create-if-absent atomic across hosts
@@ -45,10 +47,25 @@ func (c *controller) scan() (live, migrated []located, down []string) {
 		b := c.backends[n]
 		vs, err := b.list()
 		if err != nil {
+			for _, candidate := range c.servers[n] {
+				if candidate == b {
+					continue
+				}
+				if vs, err = candidate.list(); err == nil {
+					b = candidate
+					break
+				}
+			}
+		}
+		if err != nil {
 			down = append(down, fmt.Sprintf("%s (%v)", n, err))
 			continue
 		}
 		for _, v := range vs {
+			if len(c.servers[n]) > 1 && v.Backend != "ceph" {
+				down = append(down, fmt.Sprintf("%s (multiple agents require a Ceph pool)", n))
+				continue
+			}
 			if v.State == stateMigrated {
 				migrated = append(migrated, located{b, v})
 			} else {
@@ -135,10 +152,24 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 	// only that pool must be readable: an unreadable other pool must not stop provisioning.
 	vs, err := b.list()
 	if err != nil {
+		for _, candidate := range c.servers[pool] {
+			if candidate == b {
+				continue
+			}
+			if vs, err = candidate.list(); err == nil {
+				b = candidate
+				break
+			}
+		}
+	}
+	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "pool %s: %v", pool, err)
 	}
 	var existing *located
 	for _, v := range vs {
+		if len(c.servers[pool]) > 1 && v.Backend != "ceph" {
+			return nil, status.Errorf(codes.FailedPrecondition, "multiple agents require a Ceph pool: %s", pool)
+		}
 		if v.Name == name && v.State != stateMigrated {
 			existing = &located{b, v}
 		}
@@ -213,11 +244,25 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 	if l == nil {
 		return nil, status.Errorf(codes.NotFound, "no volume %s", id)
 	}
-	if l.v.State == "detaching" {
+	if l.v.Backend != "ceph" && l.v.State == "detaching" {
 		return nil, status.Errorf(codes.FailedPrecondition, "%s is detaching", id)
 	}
-	if l.v.Host != "" && l.v.Host != node {
+	if l.v.Backend != "ceph" && l.v.Host != "" && l.v.Host != node {
 		return nil, status.Errorf(codes.FailedPrecondition, "%s is attached to %s", id, l.v.Host)
+	}
+	if l.v.Backend == "ceph" && len(c.servers[l.b.name]) > 1 {
+		if c.nodeServer == nil {
+			return nil, status.Error(codes.FailedPrecondition, "missing node-to-agent mapping")
+		}
+		host, err := c.nodeServer(ctx, node)
+		if err != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "resolve node %s: %v", node, err)
+		}
+		b := c.servers[l.b.name][host]
+		if b == nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "no agent %s for pool %s", host, l.b.name)
+		}
+		l.b = b
 	}
 	nqn, err := l.b.run("attach", id, node)
 	if err != nil {
@@ -238,14 +283,31 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 	if err != nil {
 		return nil, err
 	}
-	if l == nil || l.v.Host == "" || (node != "" && l.v.Host != node) {
+	if l == nil {
+		return &csi.ControllerUnpublishVolumeResponse{}, nil
+	}
+	if l.v.Backend != "ceph" && (l.v.Host == "" || (node != "" && l.v.Host != node)) {
 		return &csi.ControllerUnpublishVolumeResponse{}, nil
 	}
 	args := []string{"detach", id}
 	if l.v.Backend == "ceph" {
 		// Recheck the attachment under the physical target's lock, not only
 		// against this controller's earlier scan.
-		args = append(args, l.v.Host)
+		if node == "" {
+			return nil, status.Error(codes.FailedPrecondition, "Ceph detach requires node identity")
+		}
+		args = append(args, node)
+		if len(c.servers[l.b.name]) > 1 {
+			host, err := c.nodeServer(ctx, node)
+			if err != nil {
+				return nil, status.Errorf(codes.FailedPrecondition, "resolve node %s: %v", node, err)
+			}
+			b := c.servers[l.b.name][host]
+			if b == nil {
+				return nil, status.Errorf(codes.FailedPrecondition, "no agent %s for pool %s", host, l.b.name)
+			}
+			l.b = b
+		}
 	}
 	if _, err := l.b.run(args...); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())

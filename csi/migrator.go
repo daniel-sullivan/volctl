@@ -220,6 +220,10 @@ func (m *migrator) reconcile(ctx context.Context, key string) error {
 			m.warn(pvc, "UnknownPool", fmt.Sprintf("pool %q does not exist (have %s)", want, strings.Join(m.c.order, ", ")))
 			return nil
 		}
+		if l.v.Backend == "ceph" {
+			m.warn(pvc, "UnsupportedPoolMove", "Ceph volumes follow the workload on the same pool; pool migration streams are ZFS-only")
+			return nil
+		}
 		snap := "mig-" + time.Now().UTC().Format("20060102150405")
 		m.rec.Eventf(pvc, corev1.EventTypeNormal, "MigrationStarted", "moving %s from %s to %s; copying while the workload runs", id, cur, want)
 		if err := m.patch(pvc, map[string]*string{annPhase: sp(phaseCopying), annTo: sp(want), annSnap: sp(snap),

@@ -18,7 +18,7 @@ func environmentArgs(args []string, environment string) []string {
 	return append(args, "--environment", environment)
 }
 
-// volctl is one backend: a ZFS pool on a cluster node whose volctl-agent runs operations for
+// volctl is one backend: a storage pool whose target's volctl-agent runs operations for
 // it, serving volumes over NVMe/TCP at target.
 type volctl struct {
 	name   string // pool name, as StorageClasses select it (parameters.pool)
@@ -37,6 +37,7 @@ type vol struct {
 	Name        string `json:"name"`
 	NQN         string `json:"nqn"`
 	Environment string `json:"environment"`
+	Backend     string `json:"backend"`
 }
 
 func (v *volctl) run(args ...string) (string, error) {

@@ -1,0 +1,261 @@
+# Sourced by volctl; shares its host lock and NVMe/TCP export code.
+# A pool has one physical target. Workload nodes don't need CephX or LUKS keys.
+CEPH_FORMAT=luks2-rbd-v1
+CEPH_STATE_KEY=volctl.state
+CEPH_CONF=$CONF_DIR/ceph/$POOL
+
+ceph_rbd() {
+	local op rc
+	# Ceph client errors can contain decoded keyring input. Never forward raw
+	# stderr to the CSI operation or journal. Preserve operation and status.
+	op=${1:-unknown}
+	case "$op" in list|create|rm|image-meta|device|snap|status|lock) ;; *) op=unknown;; esac
+	if rbd --id "$OWNER" --conf "$CEPH_CONF/ceph.conf" --keyring "$CEPH_CONF/keyring" "$@" 2>/dev/null; then
+		return 0
+	else
+		rc=$?
+		printf 'rbd %s failed (status %s); client diagnostics suppressed\n' "$op" "$rc" >&2
+		return "$rc"
+	fi
+}
+ceph_image() { printf '%s/%s\n' "$POOL" "$1"; }
+ceph_valid_vol() {
+	case "$1" in vol-*) ;; *) return 1;; esac
+	case "${1#vol-}" in ''|*[!0-9a-f]*) return 1;; esac
+}
+
+ceph_store() { ceph_rbd image-meta set "$(ceph_image "$1")" "$CEPH_STATE_KEY" "$2"; }
+ceph_decode() {
+	jq -c --arg k "$CEPH_STATE_KEY" --arg id "$1" --arg owner "$OWNER" --arg env "$ENVIRONMENT" --arg fmt "$CEPH_FORMAT" '
+		.[$k] // empty | fromjson
+		| select(.id == $id and .owner == $owner and .environment == $env and .format == $fmt)
+		| select((.state == "available" and .host == "") or
+			((.state == "in-use" or .state == "detaching") and (.host | test("^nqn\\.[A-Za-z0-9._:-]+$"))))'
+}
+ceph_load() {
+	local meta
+	meta=$(ceph_rbd image-meta list --format json "$(ceph_image "$1")") || return 1
+	printf '%s\n' "$meta" | ceph_decode "$1"
+}
+ceph_need_vol() {
+	ceph_valid_vol "$1" || die "invalid volume id"
+	CEPH_META=$(ceph_load "$1") && [ -n "$CEPH_META" ] || die "no owned encrypted Ceph volume $1 in $POOL"
+}
+ceph_prop() {
+	ceph_need_vol "$1"
+	printf '%s\n' "$CEPH_META" | jq -r --arg field "$2" '.[$field] // empty'
+}
+ceph_stamp_new() {
+	local v=$1 size=$2 t expires=null meta
+	t=$(now)
+	case "$LIFECYCLE" in ttl:*) expires=$((t + $(ttl_secs "${LIFECYCLE#ttl:}")));; esac
+	meta=$(jq -cn --arg id "$v" --argjson size "$size" --argjson created "$t" --argjson expires "$expires" \
+		--arg owner "$OWNER" --arg environment "$ENVIRONMENT" --arg format "$CEPH_FORMAT" --arg nqn "$(nqn "$v")" \
+		--arg class "$CLASS" --arg lifecycle "$LIFECYCLE" --arg name "${NAME:-}" \
+		'{$id,$size,$owner,$environment,$format,$nqn,$class,$lifecycle,$name,$created,$expires,backend:"ceph",state:"available",host:""}') || return 1
+	ceph_store "$v" "$meta"
+}
+
+ceph_newid() {
+	local v
+	v=vol-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+	[ "${#v}" -eq 36 ] && ceph_valid_vol "$v" || return 1
+	printf '%s\n' "$v"
+}
+
+ceph_create_raw() { # VOL RAW_BYTES
+	local v=$1 raw=$2
+	case "$raw" in ''|*[!0-9]*) return 1;; esac
+	[ "$raw" -gt 0 ] && [ $((raw % 1048576)) -eq 0 ] || return 1
+	ceph_rbd create --size "$((raw / 1048576))M" --image-feature layering,exclusive-lock "$(ceph_image "$v")"
+}
+
+ceph_mapped() {
+	local maps
+	maps=$(ceph_rbd device list --device-type krbd --format json) || return 1
+	printf '%s\n' "$maps" | jq -er --arg pool "$POOL" --arg vol "$1" '
+		[.[] | select(.pool == $pool and ((.namespace // "") == "") and (.name // .image) == $vol and (.snap == "-" or .snap == "")) | .device]
+		| if length == 0 then "" elif length == 1 then .[0] | select(test("^/dev/rbd[0-9]+$")) else error("multiple RBD mappings") end'
+}
+ceph_map() {
+	local dev new=
+	dev=$(ceph_mapped "$1") || return 1
+	if [ -z "$dev" ]; then
+		# Lock on the initial LUKS header read, not only on writes. A lock held
+		# elsewhere is an error; don't wait forever while holding the host lock.
+		if ! dev=$(ceph_rbd device map --device-type krbd --options exclusive,lock_on_read,lock_timeout=20 "$(ceph_image "$1")"); then
+			# RBD status reports watchers; it does not establish which watcher is
+			# the lock holder. Do not fence a potentially live client.
+			ceph_rbd status --format json "$(ceph_image "$1")" | jq -r '.watchers[]? | "RBD watcher: " + (.client // "unknown" | tostring) + " " + (.address // "unknown" | tostring)' >&2 || :
+			return 1
+		fi
+		new=1
+	fi
+	case "$dev" in /dev/rbd[0-9]*) ;; *) return 1;; esac
+	case "${dev#/dev/rbd}" in ''|*[!0-9]*) return 1;; esac
+	[ -b "$dev" ] || return 1
+	if ! dd if="$dev" of=/dev/null bs=512 count=1 2>/dev/null; then
+		ceph_rbd lock ls --format json "$(ceph_image "$1")" >&2 || :
+		if [ -n "$new" ]; then ceph_rbd device unmap --device-type krbd "$dev" || :; fi
+		return 1
+	fi
+	printf '%s\n' "$dev"
+}
+ceph_unmap() {
+	local dev
+	dev=$(ceph_mapped "$1") || return 1
+	[ -z "$dev" ] || ceph_rbd device unmap --device-type krbd "$dev"
+}
+
+ceph_log() { logger -t volctl "$POOL/$*"; }
+ceph_create() {
+	local size=$1 raw v dev REQUEST_ENV=
+	[ $# -ge 1 ] || die "usage: create SIZE [opts]"
+	shift
+	parse_opts "$@"; require_environment "$REQUEST_ENV"
+	size=$(numfmt --from=iec -- "$size") || die "invalid volume size"
+	case "$size" in ''|*[!0-9]*) die "invalid volume size";; esac
+	[ "$size" -gt 0 ] || die "volume size must be positive"
+	ceph_crypto_check || die "encryption key unavailable"
+	raw=$(ceph_crypto_raw_size "$size") || die "cannot size encrypted image"
+	v=$(ceph_newid) || die "cannot generate volume id"
+	ceph_create_raw "$v" "$raw" || die "cannot create RBD image"
+	if ! { dev=$(ceph_map "$v") && ceph_crypto_format "$v" "$dev" && ceph_unmap "$v" && ceph_stamp_new "$v" "$size"; }; then
+		ceph_unmap "$v" && ceph_rbd rm "$(ceph_image "$v")"
+		die "cannot provision encrypted image $v"
+	fi
+	ceph_log "$v create size=$size"
+	printf '%s\n' "$v"
+}
+
+ceph_publish() {
+	local v=$1 h=$2 dev mapped acl s=$NVMET/subsystems/$(nqn "$1")
+	allow_host "$h"
+	if [ -d "$s" ]; then
+		[ "$(cat "$s/attr_allow_any_host")" = 0 ] || return 1
+	fi
+	for acl in "$s"/allowed_hosts/*; do
+		if [ -L "$acl" ] && [ "${acl##*/}" != "$h" ]; then return 1; fi
+	done
+	mapped=$(ceph_map "$v") && dev=$(ceph_crypto_open "$v" "$mapped") && [ -b "$dev" ] || return 1
+	nvmet_up
+	nvmet_publish_device "$v" "$h" "$dev"
+}
+ceph_deactivate() { nvmet_unpublish "$1" && ceph_crypto_close "$1" && ceph_unmap "$1"; }
+ceph_attach() {
+	local v=$1 h=$2
+	[ $# -eq 2 ] || die "usage: attach VOL HOSTNQN"
+	case "$h" in nqn.?*) ;; *) die "host must be an NQN";; esac
+	case "$h" in *[!a-zA-Z0-9._:-]*) die "invalid host NQN";; esac
+	allow_host "$h"
+	ceph_need_vol "$v"
+	if ! (ceph_publish "$v" "$h"); then
+		die "cannot publish encrypted volume $v"
+	fi
+	ceph_log "$v attach host=$h"
+	nqn "$v"
+}
+ceph_detach() {
+	local v=$1 expected=${2:-} acl s=$NVMET/subsystems/$(nqn "$1")
+	ceph_need_vol "$v"
+	for acl in "$s"/allowed_hosts/*; do
+		if [ -L "$acl" ] && [ -n "$expected" ] && [ "${acl##*/}" != "$expected" ]; then die "$v is attached to another host"; fi
+	done
+	ceph_deactivate "$v" || die "cannot detach $v; attachment retained"
+	ceph_log "$v detach"
+}
+ceph_delete() {
+	local v=$1 status
+	shift
+	parse_opts "$@"
+	ceph_need_vol "$v"
+	if published "$v"; then
+		[ -n "$FORCE" ] || die "$v is attached; detach first or use --force"
+		ceph_detach "$v" || return 1
+	else
+		ceph_deactivate "$v" || die "cannot detach $v"
+	fi
+	status=$(ceph_rbd status --format json "$(ceph_image "$v")") || die "cannot inspect RBD watchers"
+	printf '%s\n' "$status" | jq -e '(.watchers | type == "array") and (.watchers | length == 0)' >/dev/null || die "$v has active RBD watchers"
+	ceph_rbd snap purge "$(ceph_image "$v")" && ceph_rbd rm "$(ceph_image "$v")" || die "cannot delete $v"
+	ceph_log "$v delete"
+}
+
+ceph_rows() {
+	local imgs ids v meta
+	imgs=$(ceph_rbd list --pool "$POOL" --format json) || return 1
+	ids=$(printf '%s\n' "$imgs" | jq -r 'if type == "array" then .[] else error("invalid RBD image list") end') || return 1
+	for v in $ids; do
+		ceph_valid_vol "$v" || continue
+		meta=$(ceph_load "$v") || return 1
+		if [ -n "$meta" ]; then
+			local acl host= s=$NVMET/subsystems/$(nqn "$v")
+			for acl in "$s"/allowed_hosts/*; do [ ! -L "$acl" ] || host=${acl##*/}; done
+			if [ -n "$host" ] && published "$v"; then
+				printf '%s\n' "$meta" | jq -c --arg host "$host" '.state="in-use" | .host=$host'
+			else printf '%s\n' "$meta" | jq -c '.state="available" | .host=""'; fi
+		fi
+	done
+}
+ceph_list() {
+	local rows
+	parse_opts "$@"
+	rows=$(ceph_rows) || return 1
+	if [ -n "$JSON" ]; then printf '%s\n' "$rows" | jq -s .
+	else
+		printf 'VOLUME\tBYTES\tCLASS\tSTATE\tHOST\tNAME\n'
+		printf '%s\n' "$rows" | jq -r '[.id,.size,.class,.state,.host,.name] | @tsv'
+	fi
+}
+ceph_reconcile() {
+	: # Kubernetes republishes its attachments to the selected host.
+}
+ceph_reap() {
+	local rows ids v
+	rows=$(ceph_rows) || return 1
+	ids=$(printf '%s\n' "$rows" | jq -r --argjson t "$(now)" --argjson grace "$GRACE" '
+		select(.state == "available") |
+		select((.lifecycle == "delete-on-detach" and ((.detached // "") != "" or $t - .created >= $grace)) or
+			(.expires != null and .expires <= $t)) | .id') || return 1
+	for v in $ids; do (ceph_delete "$v") || return 1; done
+}
+ceph_snapshot() {
+	local v=$1 s=$2 action=$3
+	case "$s" in ''|-*|*[!a-zA-Z0-9._-]*) die "invalid snapshot name";; esac
+	ceph_need_vol "$v"
+	ceph_rbd snap "$action" "$(ceph_image "$v")@$s"
+}
+
+ceph_dispatch() {
+	local command=$1; shift
+	case "$command" in
+		''|help|--help|-h) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; return;;
+	esac
+	[ -r /usr/local/libexec/volctl/ceph-crypto ] || die "Ceph encryption provider unavailable"
+	. /usr/local/libexec/volctl/ceph-crypto
+	[ -f "$CEPH_CONF/ceph.conf" ] && [ -f "$CEPH_CONF/keyring" ] && [ ! -L "$CEPH_CONF/keyring" ] || die "Ceph credentials unavailable for $POOL"
+	case "$(stat -c '%u:%a' "$CEPH_CONF/keyring")" in 0:400|0:600) ;; *) die "Ceph keyring must be root-only";; esac
+	case "$command" in
+		backup|restore)
+			# A backup reads an immutable snapshot. Restore writes a fresh image
+			# that remains invisible until its final metadata stamp. Neither
+			# stream should hold the shared target lock for its full duration.
+			local lib
+			lib=$(dirname "$0")/volctl-ceph-backup
+			[ -r "$lib" ] || die "cannot load Ceph backup provider"
+			. "$lib"
+			"ceph_$command" "$@"
+			return $?;;
+	esac
+	# Also lock list: creation and its first metadata stamp are separate operations.
+	exec 9>"$LOCK"; flock -w 30 9 || die "another volctl is running"
+	case "$command" in
+		create|list|attach|detach|delete|reconcile|reap) "ceph_$command" "$@";;
+		check-environment) require_environment "$1"; ceph_crypto_check;;
+		show) ceph_need_vol "$1"; printf '%s\n' "$CEPH_META" | jq .;;
+		snapshot) ceph_snapshot "$1" "$2" create;;
+		unsnap) ceph_snapshot "$1" "$2" rm;;
+		snaps) ceph_need_vol "$1"; ceph_rbd snap ls "$(ceph_image "$1")";;
+		*) die "command '$command' not supported by Ceph RBD";;
+	esac
+}

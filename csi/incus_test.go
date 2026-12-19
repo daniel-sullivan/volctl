@@ -45,6 +45,8 @@ func TestIncusVolumeEnvironmentAndMigration(t *testing.T) {
 	}{
 		{"matching", `[{"id":"vol-ab","environment":"dev","host":"nqn.host","state":"in-use"}]`, true},
 		{"wrong environment", `[{"id":"vol-ab","environment":"labs","host":"nqn.host","state":"in-use"}]`, false},
+		{"Ceph attachment", `[{"id":"vol-ab","environment":"dev","host":"nqn.host","state":"in-use","backend":"ceph"}]`, true},
+		{"Ceph detach fenced", `[{"id":"vol-ab","environment":"dev","host":"nqn.host","state":"detaching","backend":"ceph"}]`, false},
 		{"stale source before live", `[{"id":"vol-ab","environment":"dev","state":"migrated"},{"id":"vol-ab","environment":"dev","host":"nqn.host","state":"in-use"}]`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -75,6 +77,47 @@ func TestIncusSocketBindsGuest(t *testing.T) {
 	s.serve("guest-a", w, r)
 	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "host attachment failed") {
 		t.Fatalf("response %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestLegacyDetachProbesMetadataBeforeSelectingPool(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		responses map[string]string
+		want      string
+	}{
+		{"broken Ceph must not be listed", map[string]string{"ceph": "ceph", "zfs": "attached"}, "zfs"},
+		{"duplicate ZFS refuses", map[string]string{"first": "attached", "second": "attached"}, ""},
+		{"no match refuses", map[string]string{"first": "missing", "second": "missing"}, ""},
+		{"sole Ceph fallback", map[string]string{"ceph": "ceph", "zfs": "missing"}, "ceph"},
+		{"ambiguous Ceph refuses", map[string]string{"a": "ceph", "b": "ceph"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dc := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+			var pool string
+			dc.PrependReactor("create", "volctloperations", func(a ktesting.Action) (bool, runtime.Object, error) {
+				o := a.(ktesting.CreateAction).GetObject().(*unstructured.Unstructured).DeepCopy()
+				pool, _, _ = unstructured.NestedString(o.Object, "spec", "pool")
+				args, _, _ := unstructured.NestedStringSlice(o.Object, "spec", "args")
+				if strings.Join(args, " ") != "locate-zfs-attachment vol-ab nqn.host" {
+					t.Fatalf("unexpected route probe %v", args)
+				}
+				o.SetName("operation")
+				return true, o, nil
+			})
+			dc.PrependReactor("get", "volctloperations", func(a ktesting.Action) (bool, runtime.Object, error) {
+				return true, &unstructured.Unstructured{Object: map[string]any{"metadata": map[string]any{"name": "operation"}, "status": map[string]any{"phase": phaseDone, "output": tc.responses[pool]}}}, nil
+			})
+			backends := make(map[string]incusBackend)
+			for key := range tc.responses {
+				backends[key] = incusBackend{host: "h"}
+			}
+			s := &incusService{node: &node{hostnqn: "nqn.host"}, backends: backends, ops: &opClient{dc: dc}}
+			got, err := s.detachPool(context.Background(), incusRequest{Volume: "vol-ab"})
+			if got.Pool != tc.want || (err != nil) != (tc.want == "") {
+				t.Fatalf("route=%q err=%v, want route %q", got.Pool, err, tc.want)
+			}
+		})
 	}
 }
 

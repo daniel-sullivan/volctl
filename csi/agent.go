@@ -29,7 +29,8 @@ import (
 
 // subcommands an operation may run (mirrors what the controller and migrator need)
 var agentAllowed = map[string]bool{
-	"list": true, "show": true, "create": true, "attach": true, "detach": true, "delete": true,
+	"locate-zfs-attachment": true,
+	"list":                  true, "show": true, "create": true, "attach": true, "detach": true, "delete": true,
 	"snapshot": true, "snaps": true, "unsnap": true, "retire": true, "adopt": true,
 	"send": true, "recv": true,
 	"check-environment": true, "check-received": true,
@@ -167,11 +168,15 @@ func (a *agent) execute(ctx context.Context, o *unstructured.Unstructured) {
 			a.finish(ctx, o, "", fmt.Errorf("environment host agent requires a pool"), 0)
 			return
 		}
-		check := exec.CommandContext(ctx, a.volctl[0], append(append([]string{}, a.volctl[1:]...), "check-environment", a.environment)...)
-		check.Env = append(os.Environ(), "VOLCTL_SELECT="+pool, "VOLCTL_OWNER="+a.owner, "VOLCTL_ENVIRONMENT="+a.environment)
-		if out, err := check.CombinedOutput(); err != nil {
-			a.finish(ctx, o, "", fmt.Errorf("environment check: %s: %w", strings.TrimSpace(string(out)), err), 0)
-			return
+		// This exact metadata operation checks scope in the helper without
+		// initializing Ceph. check-environment would open the other pool.
+		if args[0] != "locate-zfs-attachment" {
+			check := exec.CommandContext(ctx, a.volctl[0], append(append([]string{}, a.volctl[1:]...), "check-environment", a.environment)...)
+			check.Env = append(os.Environ(), "VOLCTL_SELECT="+pool, "VOLCTL_OWNER="+a.owner, "VOLCTL_ENVIRONMENT="+a.environment)
+			if out, err := check.CombinedOutput(); err != nil {
+				a.finish(ctx, o, "", fmt.Errorf("environment check: %s: %w", strings.TrimSpace(string(out)), err), 0)
+				return
+			}
 		}
 	}
 	for _, x := range args {

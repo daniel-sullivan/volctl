@@ -9,6 +9,13 @@ permissions:
   contents: read
 
 jobs:
+  host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh -n host/volctl && sh -n host/volctl-ceph && sh host/test-ceph-provider.sh
+      - run: sh -n host/volctl-ceph-backup && sh host/test-ceph-backup.sh
+      - run: sh host/test-nvmet-listeners.sh
   go:
     runs-on: ubuntu-latest
     defaults:

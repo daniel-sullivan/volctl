@@ -28,7 +28,7 @@
 #   volctl backup VOL SNAP          stream an encrypted Ceph snapshot to stdout
 #   volctl restore < stream        restore an encrypted Ceph backup into a new volume
 #
-# Per host: /etc/volctl.conf may set VOLCTL_POOL and VOLCTL_ADDR (both required), and
+# Per host: /etc/volctl.conf (or VOLCTL_CONFIG_FILE) may set VOLCTL_POOL and VOLCTL_ADDR (both required), and
 # VOLCTL_POOLS for a host serving several pools (default: VOLCTL_POOL). VOLCTL_SELECT=<pool> in
 # the environment picks one of them for a command (the volctl-agent sets it per operation);
 # without it, reconcile and reap run for every pool and other commands use the first.
@@ -44,7 +44,8 @@
 #             | ttl:<N>[m|h|d]  (deleted once expired AND detached)
 # Volume ids: vol-xxxxxxxx.  Subsystem NQN: $NQN_PREFIX:<vol-id>, e.g. nqn.2026-12.network.yatabe:vol-1a2b3c4d.
 
-[ -r /etc/volctl.conf ] && . /etc/volctl.conf
+CONFIG_FILE=${VOLCTL_CONFIG_FILE:-/etc/volctl.conf}
+[ -r "$CONFIG_FILE" ] && . "$CONFIG_FILE"
 POOLS=${VOLCTL_POOLS:-${VOLCTL_POOL:-}}
 [ -n "$POOLS" ] || { echo "volctl: set VOLCTL_POOL (or VOLCTL_POOLS) in /etc/volctl.conf" >&2; exit 1; }
 if [ -n "${VOLCTL_SELECT:-}" ]; then

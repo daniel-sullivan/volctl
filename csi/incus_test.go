@@ -309,7 +309,7 @@ func TestIncusMountOptions(t *testing.T) {
 		{name: "explicit nodev", flags: []string{"nodev"}, want: []string{"nosuid", "nodev"}},
 		{name: "docker scratch", flags: []string{"dev"}, want: []string{"nosuid", "dev"}},
 		{name: "conflicting", flags: []string{"nodev", "dev"}, wantErr: true},
-		{name: "unknown", flags: []string{"suid"}, wantErr: true},
+		{name: "other flags retain previous behavior", flags: []string{"noatime"}, want: []string{"nosuid", "nodev"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

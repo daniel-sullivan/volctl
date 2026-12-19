@@ -72,8 +72,6 @@ func incusMountOptions(flags []string) ([]string, error) {
 			if dev {
 				return nil, fmt.Errorf("conflicting device mount flags")
 			}
-		default:
-			return nil, fmt.Errorf("unsupported Incus mount flag %q", flag)
 		}
 	}
 	if dev {

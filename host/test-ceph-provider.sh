@@ -6,6 +6,8 @@ OWNER=proof-owner
 ENVIRONMENT=proof-env
 CONF_DIR=/unused
 NQN_PREFIX=nqn.2026-12.network.yatabe
+NVMET=/nonexistent
+published() { return 1; }
 GRACE=600
 . "$(dirname "$0")/volctl-ceph"
 die() { printf '%s\n' "$*" >&2; exit 1; }
@@ -66,21 +68,38 @@ ceph_rbd() {
 }
 [ "$(ceph_list --json | jq -r '.[0].id')" = "$v" ]
 
-# Record the sequence in stdout; simulated nvmectl failures must retain the fence.
-ceph_prop() { [ "$2" = host ] && printf '%s\n' "$host"; }
-ceph_setp() { shift; printf '%s\n' "$1"; }
+# The active RBD mapping holds the exclusive lock. Detach must never write
+# image metadata while removing the export and mapping.
+ceph_need_vol() { :; }
+ceph_store() { die "detach wrote metadata"; }
+NVMET=/nonexistent
 nvmet_unpublish() { printf 'unpublish\n'; [ "$unpublish_ok" = yes ]; }
 ceph_crypto_close() { printf 'close\n'; }
 ceph_unmap() { printf 'unmap\n'; }
 ceph_log() { :; }
 unpublish_ok=no
 if trace=$(ceph_detach "$v" 2>/dev/null); then die "failed unpublish reported success"; fi
-[ "$trace" = 'state=detaching
-unpublish' ]
+[ "$trace" = 'unpublish' ]
 unpublish_ok=yes
-[ -z "$(ceph_detach "$v" nqn.2014-08.org.nvmexpress:uuid:other)" ]
-[ "$(ceph_detach "$v")" = 'state=detaching
-unpublish
+[ "$(ceph_detach "$v" "$host")" = 'unpublish
 close
-unmap
-state=available' ]
+unmap' ]
+
+# Failure releases only the mapping acquired by this attempt.
+allow_host() { :; }
+_ceph_crypto_mapper() { printf '%s\n' test-missing-mapper; }
+ceph_mapped() { printf '%s\n' "$prior_map"; }
+ceph_map() { printf '%s\n' /dev/rbd1; }
+ceph_crypto_open() { return 1; }
+nvmet_unpublish() { printf '%s\n' unpublish; }
+ceph_crypto_close() { printf '%s\n' close; }
+ceph_unmap() { printf '%s\n' unmap; }
+prior_map=
+if trace=$(ceph_publish "$v" "$host"); then die "failed open accepted"; fi
+[ "$trace" = 'unpublish
+close
+unmap' ] || die "wrong cleanup: $trace"
+prior_map=/dev/rbd1
+if trace=$(ceph_publish "$v" "$host"); then die "failed open accepted"; fi
+[ "$trace" = 'unpublish
+close' ] || die "pre-existing mapping was removed: $trace"

@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +28,9 @@ const (
 type controller struct {
 	csi.UnimplementedControllerServer
 	backends    map[string]*volctl
+	servers     map[string]map[string]*volctl // pool -> physical agent -> backend
+	nodeServer  func(context.Context, string) (string, error)
+	kube        kubernetes.Interface
 	order       []string // backend names, stable iteration order
 	defaultPool string
 	mu          sync.Mutex // volctl locks per host; this keeps create-if-absent atomic across hosts
@@ -45,10 +50,25 @@ func (c *controller) scan() (live, migrated []located, down []string) {
 		b := c.backends[n]
 		vs, err := b.list()
 		if err != nil {
+			for _, candidate := range c.servers[n] {
+				if candidate == b {
+					continue
+				}
+				if vs, err = candidate.list(); err == nil {
+					b = candidate
+					break
+				}
+			}
+		}
+		if err != nil {
 			down = append(down, fmt.Sprintf("%s (%v)", n, err))
 			continue
 		}
 		for _, v := range vs {
+			if len(c.servers[n]) > 1 && v.Backend != "ceph" {
+				down = append(down, fmt.Sprintf("%s (multiple agents require a Ceph pool)", n))
+				continue
+			}
 			if v.State == stateMigrated {
 				migrated = append(migrated, located{b, v})
 			} else {
@@ -88,6 +108,62 @@ func (c *controller) locate(pred func(vol) bool) (*located, []located, error) {
 }
 
 func validID(id string) bool { return strings.HasPrefix(id, "vol-") && argOK.MatchString(id) }
+
+const servingHostAnnotation = "volctl.io/serving-host"
+
+func (c *controller) attachment(ctx context.Context, id string) (string, string, error) {
+	if c.kube == nil {
+		return "", "", fmt.Errorf("Kubernetes client unavailable")
+	}
+	vas, err := c.kube.StorageV1().VolumeAttachments().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return "", "", err
+	}
+	name, host := "", ""
+	for _, va := range vas.Items {
+		if va.Spec.Attacher != driverName || va.Spec.Source.PersistentVolumeName == nil {
+			continue
+		}
+		pv, err := c.kube.CoreV1().PersistentVolumes().Get(ctx, *va.Spec.Source.PersistentVolumeName, metav1.GetOptions{})
+		if err != nil {
+			return "", "", err
+		}
+		if pv.Spec.CSI == nil || pv.Spec.CSI.VolumeHandle != id {
+			continue
+		}
+		if name != "" {
+			return "", "", fmt.Errorf("multiple attachments for %s", id)
+		}
+		name, host = va.Name, va.Annotations[servingHostAnnotation]
+	}
+	if name == "" {
+		return "", "", fmt.Errorf("no attachment for %s", id)
+	}
+	return name, host, nil
+}
+
+func (c *controller) saveServingHost(ctx context.Context, id, host string) (string, error) {
+	name, old, err := c.attachment(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if old != "" {
+		return old, nil
+	}
+	va, err := c.kube.StorageV1().VolumeAttachments().Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return "", err
+	}
+	if va.Annotations == nil {
+		va.Annotations = map[string]string{}
+	}
+	if old = va.Annotations[servingHostAnnotation]; old != "" {
+		return old, nil
+	}
+	va.Annotations[servingHostAnnotation] = host
+	_, err = c.kube.StorageV1().VolumeAttachments().Update(ctx, va, metav1.UpdateOptions{})
+	return host, err
+}
 
 func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
 	name := req.GetName()
@@ -135,10 +211,33 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 	// only that pool must be readable: an unreadable other pool must not stop provisioning.
 	vs, err := b.list()
 	if err != nil {
+		for _, candidate := range c.servers[pool] {
+			if candidate == b {
+				continue
+			}
+			if vs, err = candidate.list(); err == nil {
+				b = candidate
+				break
+			}
+		}
+	}
+	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "pool %s: %v", pool, err)
+	}
+	if len(c.servers[pool]) > 1 {
+		kind, err := b.run("locate-zfs-attachment", "vol-0", "nqn.probe")
+		if err != nil {
+			return nil, status.Errorf(codes.Unavailable, "pool %s type: %v", pool, err)
+		}
+		if strings.TrimSpace(kind) != "ceph" {
+			return nil, status.Errorf(codes.FailedPrecondition, "multiple agents require a Ceph pool: %s", pool)
+		}
 	}
 	var existing *located
 	for _, v := range vs {
+		if len(c.servers[pool]) > 1 && v.Backend != "ceph" {
+			return nil, status.Errorf(codes.FailedPrecondition, "multiple agents require a Ceph pool: %s", pool)
+		}
 		if v.Name == name && v.State != stateMigrated {
 			existing = &located{b, v}
 		}
@@ -213,18 +312,42 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 	if l == nil {
 		return nil, status.Errorf(codes.NotFound, "no volume %s", id)
 	}
-	if l.v.State == "detaching" {
+	if l.v.Backend != "ceph" && l.v.State == "detaching" {
 		return nil, status.Errorf(codes.FailedPrecondition, "%s is detaching", id)
 	}
-	if l.v.Host != "" && l.v.Host != node {
+	if l.v.Backend != "ceph" && l.v.Host != "" && l.v.Host != node {
 		return nil, status.Errorf(codes.FailedPrecondition, "%s is attached to %s", id, l.v.Host)
+	}
+	if l.v.Backend == "ceph" && len(c.servers[l.b.name]) > 1 {
+		if c.nodeServer == nil {
+			return nil, status.Error(codes.FailedPrecondition, "missing node-to-agent mapping")
+		}
+		_, host, err := c.attachment(ctx, id)
+		if err != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "find attachment: %v", err)
+		}
+		if host == "" {
+			host, err = c.nodeServer(ctx, node)
+			if err != nil {
+				return nil, status.Errorf(codes.FailedPrecondition, "resolve node %s: %v", node, err)
+			}
+			host, err = c.saveServingHost(ctx, id, host)
+		}
+		if err != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "record serving host: %v", err)
+		}
+		b := c.servers[l.b.name][host]
+		if b == nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "no agent %s for pool %s", host, l.b.name)
+		}
+		l.b = b
 	}
 	nqn, err := l.b.run("attach", id, node)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	return &csi.ControllerPublishVolumeResponse{PublishContext: map[string]string{
-		"nqn": nqn, "traddr": l.b.target, "pool": l.b.name}}, nil
+		"nqn": nqn, "traddr": l.b.target, "pool": l.b.name, "serving-host": l.b.node}}, nil
 }
 
 func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.ControllerUnpublishVolumeRequest) (*csi.ControllerUnpublishVolumeResponse, error) {
@@ -238,14 +361,31 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 	if err != nil {
 		return nil, err
 	}
-	if l == nil || l.v.Host == "" || (node != "" && l.v.Host != node) {
+	if l == nil {
+		return &csi.ControllerUnpublishVolumeResponse{}, nil
+	}
+	if l.v.Backend != "ceph" && (l.v.Host == "" || (node != "" && l.v.Host != node)) {
 		return &csi.ControllerUnpublishVolumeResponse{}, nil
 	}
 	args := []string{"detach", id}
 	if l.v.Backend == "ceph" {
 		// Recheck the attachment under the physical target's lock, not only
 		// against this controller's earlier scan.
-		args = append(args, l.v.Host)
+		if node == "" {
+			return nil, status.Error(codes.FailedPrecondition, "Ceph detach requires node identity")
+		}
+		args = append(args, node)
+		if len(c.servers[l.b.name]) > 1 {
+			_, host, err := c.attachment(ctx, id)
+			if err != nil || host == "" {
+				return nil, status.Errorf(codes.FailedPrecondition, "missing serving host for %s: %v", id, err)
+			}
+			b := c.servers[l.b.name][host]
+			if b == nil {
+				return nil, status.Errorf(codes.FailedPrecondition, "no agent %s for pool %s", host, l.b.name)
+			}
+			l.b = b
+		}
 	}
 	if _, err := l.b.run(args...); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())

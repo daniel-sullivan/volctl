@@ -27,6 +27,7 @@ func main() {
 	endpoint := flag.String("endpoint", "unix:///csi/csi.sock", "CSI endpoint")
 	mode := flag.String("mode", "", "controller or node")
 	backends := flag.String("backends", "", "pool=node@ip,... pools (required), the node whose agent serves each, and its NVMe/TCP address (controller)")
+	nodeHostLabel := flag.String("node-host-label", "apollo.regali.co.jp/physical-host", "Kubernetes node label naming its physical volctl agent (controller)")
 	defaultPool := flag.String("default-pool", "", "pool for StorageClasses without parameters.pool; default the first --backends pool (controller)")
 	nodeName := flag.String("node-name", os.Getenv("NODE_NAME"), "this node (agent)")
 	owner := flag.String("owner", "", "stable creating-cluster identity (agent or incus-host)")
@@ -128,15 +129,25 @@ func main() {
 	case "controller":
 		kc := kubeClients()
 		ops := &opClient{dc: kc.dyn}
-		c := &controller{backends: map[string]*volctl{}, defaultPool: *defaultPool}
+		c := &controller{backends: map[string]*volctl{}, servers: map[string]map[string]*volctl{}, defaultPool: *defaultPool, nodeServer: nodeServerResolver(kc.cs, *nodeHostLabel), kube: kc.cs}
 		for _, kv := range strings.Split(*backends, ",") {
 			pool, rest, ok := strings.Cut(strings.TrimSpace(kv), "=")
 			node, ip, ok2 := strings.Cut(rest, "@")
-			if !ok || !ok2 || !argOK.MatchString(pool) || !argOK.MatchString(node) || net.ParseIP(ip) == nil || c.backends[pool] != nil {
-				log.Fatalf("bad --backends entry %q (want pool=node@ip, pools unique)", kv)
+			if !ok || !ok2 || !argOK.MatchString(pool) || !argOK.MatchString(node) || net.ParseIP(ip) == nil {
+				log.Fatalf("bad --backends entry %q (want pool=node@ip)", kv)
 			}
-			c.backends[pool] = &volctl{name: pool, node: node, target: ip, ops: ops}
-			c.order = append(c.order, pool)
+			if c.servers[pool] == nil {
+				c.servers[pool] = map[string]*volctl{}
+			}
+			if c.servers[pool][node] != nil {
+				log.Fatalf("duplicate agent %s for pool %s", node, pool)
+			}
+			b := &volctl{name: pool, node: node, target: ip, ops: ops}
+			c.servers[pool][node] = b
+			if c.backends[pool] == nil {
+				c.backends[pool] = b
+				c.order = append(c.order, pool)
+			}
 		}
 		if len(c.order) == 0 {
 			log.Fatal("--backends is required (pool=node@ip,...)")

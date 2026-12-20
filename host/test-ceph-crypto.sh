@@ -65,8 +65,9 @@ ceph_crypto_close "$v"
 [ "$(cat "$tmp/calls")" = "close volctl-$v" ]
 
 # Volume IDs become device-mapper names: reject anything that is not a volctl ID.
+[ "$(_ceph_crypto_mapper "$v")" = "volctl-$v" ]
 for id in '' vol- vol-A1 ../vol-a1 vol-a1/b -vol-a1; do
-	if ceph_crypto_format "$id" /dev/rbd0 || ceph_crypto_open "$id" /dev/rbd0 || \
+	if _ceph_crypto_mapper "$id" || ceph_crypto_format "$id" /dev/rbd0 || ceph_crypto_open "$id" /dev/rbd0 || \
 		ceph_crypto_close "$id" || ceph_crypto_verify "$id" /dev/rbd0; then
 		die "invalid volume ID accepted: $id"
 	fi

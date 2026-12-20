@@ -13,6 +13,7 @@
 #   ceph_crypto_open VOL DEV       open DEV; print the plaintext device
 #   ceph_crypto_close VOL          close VOL's plaintext device if it is open
 #   ceph_crypto_verify VOL DEV     DEV has volctl's LUKS2 layout and opens with the key
+#   _ceph_crypto_mapper VOL        device-mapper name of VOL's plaintext device
 
 # The data segment starts after the LUKS2 header and keyslots (cryptsetup's default
 # 16 MiB), pinned so restore can predict an image's size across cryptsetup versions.
@@ -25,7 +26,7 @@ ceph_crypto_key() {
 	location=$(key_location) || return 1
 	printf '%s\n' "${location#file://}"
 }
-ceph_crypto_name() {
+_ceph_crypto_mapper() {
 	ceph_valid_vol "$1" || return 1
 	printf 'volctl-%s\n' "$1"
 }
@@ -38,7 +39,7 @@ ceph_crypto_raw_size() {
 
 ceph_crypto_format() {
 	local key
-	ceph_crypto_name "$1" >/dev/null && [ -n "$2" ] || return 1
+	_ceph_crypto_mapper "$1" >/dev/null && [ -n "$2" ] || return 1
 	key=$(ceph_crypto_key) || return 1
 	# The key is 256 random bits, so key stretching adds nothing. Argon2id's default
 	# second and up to 1 GiB per open would run for every volume while reconcile
@@ -50,7 +51,7 @@ ceph_crypto_format() {
 
 ceph_crypto_open() {
 	local name key backing
-	name=$(ceph_crypto_name "$1") && [ -n "$2" ] || return 1
+	name=$(_ceph_crypto_mapper "$1") && [ -n "$2" ] || return 1
 	if [ -e "$CEPH_CRYPTO_MAPPER/$name" ]; then
 		# Reconcile republishes open volumes: accept only the mapping over this image.
 		backing=$(cryptsetup status "$name" | sed -n 's/^ *device: *//p') || return 1
@@ -64,14 +65,14 @@ ceph_crypto_open() {
 
 ceph_crypto_close() {
 	local name
-	name=$(ceph_crypto_name "$1") || return 1
+	name=$(_ceph_crypto_mapper "$1") || return 1
 	[ -e "$CEPH_CRYPTO_MAPPER/$name" ] || return 0
 	cryptsetup close "$name"
 }
 
 ceph_crypto_verify() {
 	local key
-	ceph_crypto_name "$1" >/dev/null && [ -n "$2" ] || return 1
+	_ceph_crypto_mapper "$1" >/dev/null && [ -n "$2" ] || return 1
 	key=$(ceph_crypto_key) || return 1
 	cryptsetup luksDump --dump-json-metadata "$2" |
 		jq -e --arg offset "$CEPH_CRYPTO_OFFSET" '.segments["0"] | .offset == $offset and .size == "dynamic"' >/dev/null || return 1

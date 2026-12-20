@@ -9,10 +9,11 @@ encrypted=${4:-}
 case "$encrypted" in *[!a-zA-Z0-9._=\ -]*) echo "invalid encrypted pool mapping" >&2; exit 1;; esac
 d=$(dirname "$0")
 tmp=$(ssh "$t" mktemp -d)
-scp -q "$d/volctl" "$d/volctl-ceph" "$d/volctl-ceph-backup" "$d"/systemd/volctl-* "$t:$tmp/"
+scp -q "$d/volctl" "$d/volctl-ceph" "$d/volctl-ceph-backup" "$d/ceph-crypto" "$d"/systemd/volctl-* "$t:$tmp/"
 ssh "$t" "set -e; cd $tmp
 sudo install -m 755 volctl /usr/sbin/
 sudo install -m 644 volctl-ceph volctl-ceph-backup /usr/sbin/
+sudo install -D -m 644 ceph-crypto /usr/local/libexec/volctl/ceph-crypto
 sudo install -m 644 volctl-reconcile.service volctl-reap.service volctl-reap.timer /etc/systemd/system/
 printf 'VOLCTL_POOLS="%s"\nVOLCTL_ADDR=%s\nVOLCTL_ENCRYPTED_POOLS="%s"\n' '$pool' '$addr' '$encrypted' | sudo tee /etc/volctl.conf >/dev/null
 echo nvmet-tcp | sudo tee /etc/modules-load.d/nvmet-tcp.conf >/dev/null

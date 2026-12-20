@@ -191,6 +191,14 @@ Install `volctl-ceph` alongside `volctl`, the Ceph encryption hooks at
 available on the physical target. Use the existing owner and environment host
 NQN allowlists, with both containing every authorized workload node's NQN.
 
+The hooks format each image as a LUKS2 container with cryptsetup on the target's
+krbd mapping, keyed by the pool environment's key at
+`/etc/volctl/keys/<environment>.key`: the same 32-byte, root-only file that
+encrypts that environment's ZFS volumes. cryptsetup reads the key from that file;
+nothing copies it. An image formatted for one environment does not open with
+another environment's key. Each image holds a 16 MiB LUKS2 header ahead of its
+data, so an RBD image is 16 MiB larger than the volume, rounded up to whole MiB.
+
 Configure the pool in CSI as `pool=host@ip` entries, one per host, with `parameters.pool` and
 `parameters.environment` set on its StorageClass. Volctl opens the encrypted
 image only on the target and exports its logical device over NVMe/TCP; the
@@ -204,6 +212,15 @@ and ciphertext. `volctl restore < backup` verifies the image with the destinatio
 environment's key and prints a new volume ID; it never writes into an existing
 volume. Select the pool and matching owner through `VOLCTL_SELECT` and
 `VOLCTL_OWNER` when running these host commands directly.
+
+## Releases
+
+Each `v*` tag publishes a GitHub release with the host files as assets:
+`volctl`, `volctl-ceph`, `volctl-ceph-backup`, `ceph-crypto`, the systemd
+units and `SHA256SUMS`. Fetch them from
+`https://github.com/daniel-sullivan/volctl/releases/download/<tag>/<file>`, for
+example with Ansible `get_url` and
+`checksum: sha256:https://github.com/daniel-sullivan/volctl/releases/download/<tag>/SHA256SUMS`.
 
 ## License
 

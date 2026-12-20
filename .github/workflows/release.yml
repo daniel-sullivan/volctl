@@ -1,0 +1,32 @@
+name: Release
+
+# module-choice: publish release assets
+#   cli/cli gh release create (GitHub, preinstalled on runners): stars 47652, release 2026-12, commit 2026-12, issues 1178, upstream-owned
+#   softprops/action-gh-release: stars 5809, release 2026-12, commit 2026-12, issues 114
+#   ncipollo/release-action: stars 1680, release 2026-03, commit 2026-12, issues 9
+#   actions/create-release: archived upstream (2021)
+#   pick: cli/cli
+# module-choice: checkout
+#   actions/checkout: stars 9077, release v7.0.1 2026-07, commit 2026-12, issues 712, upstream-owned
+#   pick: actions/checkout@v4 (the major ci.yml already pins in this repo)
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish host scripts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir dist
+          cp host/volctl host/volctl-ceph host/volctl-ceph-backup host/ceph-crypto host/systemd/volctl-* dist/
+          (cd dist && sha256sum -- * > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "$GITHUB_REF_NAME" --generate-notes

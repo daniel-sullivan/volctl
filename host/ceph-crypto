@@ -1,0 +1,80 @@
+# Ceph encryption hooks for volctl-ceph, installed at /usr/local/libexec/volctl/ceph-crypto
+# and sourced after volctl and volctl-ceph.
+#
+# Each RBD image is a LUKS2 container that cryptsetup writes and opens on the target's krbd
+# mapping. The key is the pool environment's 32-byte key at $CONF_DIR/keys/$ENVIRONMENT.key,
+# the same file that encrypts its ZFS datasets; cryptsetup reads it from there and this file
+# never copies it. An image formatted for one environment cannot be opened with another
+# environment's key.
+#
+#   ceph_crypto_check              the environment key is present and root-only
+#   ceph_crypto_raw_size BYTES     RBD image bytes holding BYTES of plaintext
+#   ceph_crypto_format VOL DEV     write a new LUKS2 header to DEV
+#   ceph_crypto_open VOL DEV       open DEV; print the plaintext device
+#   ceph_crypto_close VOL          close VOL's plaintext device if it is open
+#   ceph_crypto_verify VOL DEV     DEV has volctl's LUKS2 layout and opens with the key
+#   _ceph_crypto_mapper VOL        device-mapper name of VOL's plaintext device
+
+# The data segment starts after the LUKS2 header and keyslots (cryptsetup's default
+# 16 MiB), pinned so restore can predict an image's size across cryptsetup versions.
+CEPH_CRYPTO_OFFSET=16777216
+CEPH_CRYPTO_ALIGN=1048576 # RBD images are whole MiB
+CEPH_CRYPTO_MAPPER=/dev/mapper
+
+ceph_crypto_key() {
+	local location
+	location=$(key_location) || return 1
+	printf '%s\n' "${location#file://}"
+}
+_ceph_crypto_mapper() {
+	ceph_valid_vol "$1" || return 1
+	printf 'volctl-%s\n' "$1"
+}
+ceph_crypto_check() { ceph_crypto_key >/dev/null; }
+
+ceph_crypto_raw_size() {
+	case "$1" in ''|0*|*[!0-9]*) return 1;; esac
+	printf '%s\n' "$(( ($1 + CEPH_CRYPTO_ALIGN - 1) / CEPH_CRYPTO_ALIGN * CEPH_CRYPTO_ALIGN + CEPH_CRYPTO_OFFSET ))"
+}
+
+ceph_crypto_format() {
+	local key
+	_ceph_crypto_mapper "$1" >/dev/null && [ -n "$2" ] || return 1
+	key=$(ceph_crypto_key) || return 1
+	# The key is 256 random bits, so key stretching adds nothing. Argon2id's default
+	# second and up to 1 GiB per open would run for every volume while reconcile
+	# holds the host lock; PBKDF2 at its minimum keeps opens immediate.
+	cryptsetup luksFormat --batch-mode --type luks2 --offset "$((CEPH_CRYPTO_OFFSET / 512))" \
+		--pbkdf pbkdf2 --pbkdf-force-iterations 1000 \
+		--key-file "$key" --keyfile-size 32 "$2" >/dev/null
+}
+
+ceph_crypto_open() {
+	local name key backing
+	name=$(_ceph_crypto_mapper "$1") && [ -n "$2" ] || return 1
+	if [ -e "$CEPH_CRYPTO_MAPPER/$name" ]; then
+		# Reconcile republishes open volumes: accept only the mapping over this image.
+		backing=$(cryptsetup status "$name" | sed -n 's/^ *device: *//p') || return 1
+		[ "$backing" = "$2" ] || return 1
+	else
+		key=$(ceph_crypto_key) || return 1
+		cryptsetup open --type luks2 --key-file "$key" --keyfile-size 32 "$2" "$name" >/dev/null || return 1
+	fi
+	printf '%s/%s\n' "$CEPH_CRYPTO_MAPPER" "$name"
+}
+
+ceph_crypto_close() {
+	local name
+	name=$(_ceph_crypto_mapper "$1") || return 1
+	[ -e "$CEPH_CRYPTO_MAPPER/$name" ] || return 0
+	cryptsetup close "$name"
+}
+
+ceph_crypto_verify() {
+	local key
+	_ceph_crypto_mapper "$1" >/dev/null && [ -n "$2" ] || return 1
+	key=$(ceph_crypto_key) || return 1
+	cryptsetup luksDump --dump-json-metadata "$2" |
+		jq -e --arg offset "$CEPH_CRYPTO_OFFSET" '.segments["0"] | .offset == $offset and .size == "dynamic"' >/dev/null || return 1
+	cryptsetup open --test-passphrase --type luks2 --key-file "$key" --keyfile-size 32 "$2"
+}

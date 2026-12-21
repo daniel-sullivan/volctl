@@ -27,9 +27,9 @@ jobs:
           mkdir -p dist
           cd csi
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=3b6e73f8f16d572429b0b422c6de2d75a9cce47b" -o ../dist/volctl-csi-linux-amd64 .
-          sha256sum ../dist/volctl-csi-linux-amd64 > ../dist/SHA256SUMS
-          docker buildx build --platform linux/amd64 --output type=oci,dest=../dist/volctl-csi-linux-amd64.oci.tar --tag volctl-csi:3b6e73f8f16d572429b0b422c6de2d75a9cce47b --file Dockerfile .
           cd ../dist
+          sha256sum volctl-csi-linux-amd64 > SHA256SUMS
+          docker buildx build --platform linux/amd64 --output type=oci,dest=volctl-csi-linux-amd64.oci.tar --tag volctl-csi:3b6e73f8f16d572429b0b422c6de2d75a9cce47b --file ../csi/Dockerfile ../csi
           sha256sum volctl-csi-linux-amd64.oci.tar >> SHA256SUMS
           tar -xOf volctl-csi-linux-amd64.oci.tar index.json > oci-index.json
           jq -er '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest' oci-index.json > oci-manifest-digest.txt

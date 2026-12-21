@@ -1,0 +1,24 @@
+name: CSI OCI build
+
+on:
+  push:
+    branches: [csi-build-only]
+
+permissions:
+  contents: read
+
+# module-choice: build CSI image locally in the runner
+#   Docker CLI build (provided by ubuntu-latest): stock builder, no publication credentials or registry action
+#   Docker Buildx: standard advanced builder, unnecessary for a single-platform local OCI build
+#   pick: Docker CLI build (stock and least machinery for this build-only job)
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 3b6e73f8f16d572429b0b422c6de2d75a9cce47b
+      - name: Build the pinned CSI image without publishing it
+        run: docker build --pull --tag volctl-csi:3b6e73f8f16d572429b0b422c6de2d75a9cce47b --file csi/Dockerfile csi
+      - name: Verify the image starts and reports its version
+        run: docker run --rm --entrypoint /usr/local/bin/volctl-csi volctl-csi:3b6e73f8f16d572429b0b422c6de2d75a9cce47b --help

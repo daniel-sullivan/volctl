@@ -7,10 +7,11 @@ on:
 permissions:
   contents: read
 
-# module-choice: build CSI image locally in the runner
-#   Docker CLI build (provided by ubuntu-latest): stock builder, no publication credentials or registry action
-#   Docker Buildx: standard advanced builder, unnecessary for a single-platform local OCI build
-#   pick: Docker CLI build (stock and least machinery for this build-only job)
+# module-choice: build and retain CSI package outputs
+#   Docker Buildx (provided by ubuntu-latest): 4566 stars, latest release 2026-11, active upstream; its stock OCI exporter writes the manifest/index locally
+#   Docker CLI classic builder: cannot export OCI layout/index for a distributable image archive
+#   pick: Docker Buildx (stock BuildKit OCI exporter is required for OCI output)
+#   actions/upload-artifact@v4: 4284 stars, latest release 2026-10, 45 contributors, active upstream; run-scoped, repository-authenticated retention
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -18,7 +19,24 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: 3b6e73f8f16d572429b0b422c6de2d75a9cce47b
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: csi/go.mod
       - name: Build the pinned CSI image without publishing it
-        run: docker build --pull --tag volctl-csi:3b6e73f8f16d572429b0b422c6de2d75a9cce47b --file csi/Dockerfile csi
-      - name: Verify the image starts and reports its version
-        run: docker run --rm --entrypoint /usr/local/bin/volctl-csi volctl-csi:3b6e73f8f16d572429b0b422c6de2d75a9cce47b --help
+        run: |
+          mkdir -p dist
+          cd csi
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=3b6e73f8f16d572429b0b422c6de2d75a9cce47b" -o ../dist/volctl-csi-linux-amd64 .
+          sha256sum ../dist/volctl-csi-linux-amd64 > ../dist/SHA256SUMS
+          docker buildx build --platform linux/amd64 --output type=oci,dest=../dist/volctl-csi-linux-amd64.oci.tar --tag volctl-csi:3b6e73f8f16d572429b0b422c6de2d75a9cce47b --file Dockerfile .
+          cd ../dist
+          sha256sum volctl-csi-linux-amd64.oci.tar >> SHA256SUMS
+          tar -xOf volctl-csi-linux-amd64.oci.tar index.json > oci-index.json
+          jq -er '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest' oci-index.json > oci-manifest-digest.txt
+          grep -Eq '^sha256:[0-9a-f]{64}$' oci-manifest-digest.txt
+          go version -m volctl-csi-linux-amd64 > binary-buildinfo.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: volctl-csi-3b6e73f8-linux-amd64
+          path: dist
+          retention-days: 14

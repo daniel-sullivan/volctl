@@ -116,11 +116,11 @@ ceph_create() {
 	size=$(numfmt --from=iec -- "$size") || die "invalid volume size"
 	case "$size" in ''|*[!0-9]*) die "invalid volume size";; esac
 	[ "$size" -gt 0 ] || die "volume size must be positive"
-	ceph_crypto_check || die "encryption key unavailable"
-	raw=$(ceph_crypto_raw_size "$size") || die "cannot size encrypted image"
+	volume_crypto_check || die "encryption key unavailable"
+	raw=$(volume_crypto_raw_size "$size") || die "cannot size encrypted image"
 	v=$(ceph_newid) || die "cannot generate volume id"
 	ceph_create_raw "$v" "$raw" || die "cannot create RBD image"
-	if ! { dev=$(ceph_map "$v") && ceph_crypto_format "$v" "$dev" && ceph_unmap "$v" && ceph_stamp_new "$v" "$size"; }; then
+	if ! { dev=$(ceph_map "$v") && volume_crypto_format "$v" "$dev" && ceph_unmap "$v" && ceph_stamp_new "$v" "$size"; }; then
 		ceph_unmap "$v" && ceph_rbd rm "$(ceph_image "$v")"
 		die "cannot provision encrypted image $v"
 	fi
@@ -138,18 +138,18 @@ ceph_publish() {
 		if [ -L "$acl" ] && [ "${acl##*/}" != "$h" ]; then return 1; fi
 	done
 	before=$(ceph_mapped "$v") || return 1
-	mapper=$(_ceph_crypto_mapper "$v") || return 1
+	mapper=$(_volume_crypto_mapper "$v") || return 1
 	[ ! -b "/dev/mapper/$mapper" ] || had_mapper=1
 	[ -d "$s" ] || new_export=1
-	if mapped=$(ceph_map "$v") && dev=$(ceph_crypto_open "$v" "$mapped") && [ -b "$dev" ] &&
+	if mapped=$(ceph_map "$v") && dev=$(volume_crypto_open "$v" "$mapped") && [ -b "$dev" ] &&
 		(nvmet_up) && nvmet_publish_device "$v" "$h" "$dev"; then return 0; fi
 	# Only tear down resources created by this attempt.
 	if [ -n "$new_export" ]; then nvmet_unpublish "$v" || return 1; fi
-	if [ -z "$had_mapper" ]; then ceph_crypto_close "$v" || return 1; fi
+	if [ -z "$had_mapper" ]; then volume_crypto_close "$v" || return 1; fi
 	if [ -z "$before" ]; then ceph_unmap "$v" || return 1; fi
 	return 1
 }
-ceph_deactivate() { nvmet_unpublish "$1" && ceph_crypto_close "$1" && ceph_unmap "$1"; }
+ceph_deactivate() { nvmet_unpublish "$1" && volume_crypto_close "$1" && ceph_unmap "$1"; }
 ceph_attach() {
 	local v=$1 h=$2
 	[ $# -eq 2 ] || die "usage: attach VOL HOSTNQN"
@@ -239,8 +239,6 @@ ceph_dispatch() {
 	case "$command" in
 		''|help|--help|-h) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; return;;
 	esac
-	[ -r /usr/local/libexec/volctl/ceph-crypto ] || die "Ceph encryption provider unavailable"
-	. /usr/local/libexec/volctl/ceph-crypto
 	[ -f "$CEPH_CONF/ceph.conf" ] && [ -f "$CEPH_CONF/keyring" ] && [ ! -L "$CEPH_CONF/keyring" ] || die "Ceph credentials unavailable for $POOL"
 	case "$(stat -c '%u:%a' "$CEPH_CONF/keyring")" in 0:400|0:600) ;; *) die "Ceph keyring must be root-only";; esac
 	case "$command" in
@@ -259,7 +257,7 @@ ceph_dispatch() {
 	exec 9>"$LOCK"; flock -w 30 9 || die "another volctl is running"
 	case "$command" in
 		create|list|attach|detach|delete|reconcile|reap) "ceph_$command" "$@";;
-		check-environment) require_environment "$1"; ceph_crypto_check;;
+		check-environment) require_environment "$1"; volume_crypto_check;;
 		show) ceph_need_vol "$1"; printf '%s\n' "$CEPH_META" | jq .;;
 		snapshot) ceph_snapshot "$1" "$2" create;;
 		unsnap) ceph_snapshot "$1" "$2" rm;;

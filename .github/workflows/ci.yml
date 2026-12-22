@@ -16,7 +16,7 @@ jobs:
       - run: sh -n host/volctl && sh -n host/volctl-ceph && sh host/test-ceph-provider.sh
       - run: sh -n host/volctl-ceph-backup && sh host/test-ceph-backup.sh
       - run: sudo apt-get install -y --no-install-recommends cryptsetup-bin
-      - run: sh -n host/ceph-crypto && sh host/test-ceph-crypto.sh
+      - run: sh -n host/volctl-crypto && sh host/test-volctl-crypto.sh
       - run: sh host/test-nvmet-listeners.sh
   go:
     runs-on: ubuntu-latest

@@ -17,14 +17,14 @@ existing=$tmp/existing-destination
 ceph_valid_vol() { case "$1" in vol-????????????????????????????????) return 0;; *) return 1;; esac; }
 ceph_need_vol() { ceph_valid_vol "$1"; }
 ceph_prop() { [ "$1" = "$source_id" ] && [ "$2" = size ] && printf '%s\n' "$logical_size"; }
-ceph_crypto_check() { return 0; }
-ceph_crypto_raw_size() { [ "$1" = "$logical_size" ] && printf '%s\n' "$raw_size"; }
+volume_crypto_check() { return 0; }
+volume_crypto_raw_size() { [ "$1" = "$logical_size" ] && printf '%s\n' "$raw_size"; }
 ceph_image() { printf 'proof/%s\n' "$1"; }
 ceph_is_block_device() { [ -f "$1" ]; }
 ceph_unmap() { printf 'unmap %s\n' "$1" >> "$calls"; }
 ceph_map() { : > "$tmp/newmapped"; printf '%s\n' "$tmp/newmapped"; }
 ceph_stamp_new() { printf 'stamp %s %s\n' "$1" "$2" >> "$calls"; }
-ceph_crypto_verify() { [ "$1" = "$new_id" ] && [ -s "$2" ]; }
+volume_crypto_verify() { [ "$1" = "$new_id" ] && [ -s "$2" ]; }
 blockdev() { case "$1" in --getsize64) printf '%s\n' "$raw_size";; --flushbufs) return 0;; esac; }
 od() { printf ' %s\n' a1 b2 c3 d4 e5 f6 01 23 45 67 89 ab cd ef 00 11; }
 ceph_rbd() {

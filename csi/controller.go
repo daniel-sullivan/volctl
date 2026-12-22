@@ -5,6 +5,7 @@ import (
 	"fmt"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,38 +44,58 @@ type located struct {
 	v vol
 }
 
-// scan lists every backend. Unreachable backends are reported in down; callers decide whether
-// a missing answer from them matters.
-func (c *controller) scan() (live, migrated []located, down []string) {
-	for _, n := range c.order {
-		b := c.backends[n]
+// scanPool lists each independent ZFS host and deduplicates shared Ceph pools.
+func (c *controller) scanPool(pool string) (live, migrated []located, down []string) {
+	nodes := make([]string, 0, len(c.servers[pool]))
+	for node := range c.servers[pool] {
+		nodes = append(nodes, node)
+	}
+	sort.Strings(nodes)
+	if len(nodes) == 0 && c.backends[pool] != nil {
+		nodes = append(nodes, c.backends[pool].node)
+	}
+	cephSeen := false
+	for _, node := range nodes {
+		b := c.servers[pool][node]
+		if b == nil {
+			b = c.backends[pool]
+		}
 		vs, err := b.list()
 		if err != nil {
-			for _, candidate := range c.servers[n] {
-				if candidate == b {
-					continue
-				}
-				if vs, err = candidate.list(); err == nil {
-					b = candidate
-					break
-				}
-			}
-		}
-		if err != nil {
-			down = append(down, fmt.Sprintf("%s (%v)", n, err))
+			down = append(down, fmt.Sprintf("%s@%s (%v)", pool, node, err))
 			continue
 		}
-		for _, v := range vs {
-			if len(c.servers[n]) > 1 && v.Backend != "ceph" {
-				down = append(down, fmt.Sprintf("%s (multiple agents require a Ceph pool)", n))
+		kind, err := b.run("locate-zfs-attachment", "vol-0", "nqn.probe")
+		if err != nil {
+			down = append(down, fmt.Sprintf("%s@%s (%v)", pool, node, err))
+			continue
+		}
+		if strings.TrimSpace(kind) == "ceph" {
+			if cephSeen {
 				continue
 			}
+			cephSeen = true
+		}
+		for _, v := range vs {
 			if v.State == stateMigrated {
 				migrated = append(migrated, located{b, v})
 			} else {
 				live = append(live, located{b, v})
 			}
 		}
+	}
+	if cephSeen {
+		down = nil
+	}
+	return
+}
+
+func (c *controller) scan() (live, migrated []located, down []string) {
+	for _, pool := range c.order {
+		l, m, d := c.scanPool(pool)
+		live = append(live, l...)
+		migrated = append(migrated, m...)
+		down = append(down, d...)
 	}
 	return
 }
@@ -206,41 +227,42 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// Idempotency: a retried CreateVolume finds the volume made by an earlier attempt. That copy
-	// can only be on the requested pool (a volume still being created has no PV to migrate), so
-	// only that pool must be readable: an unreadable other pool must not stop provisioning.
-	vs, err := b.list()
-	if err != nil {
-		for _, candidate := range c.servers[pool] {
-			if candidate == b {
-				continue
-			}
-			if vs, err = candidate.list(); err == nil {
-				b = candidate
-				break
-			}
-		}
-	}
-	if err != nil {
-		return nil, status.Errorf(codes.Unavailable, "pool %s: %v", pool, err)
-	}
-	if len(c.servers[pool]) > 1 {
-		kind, err := b.run("locate-zfs-attachment", "vol-0", "nqn.probe")
-		if err != nil {
-			return nil, status.Errorf(codes.Unavailable, "pool %s type: %v", pool, err)
-		}
-		if strings.TrimSpace(kind) != "ceph" {
-			return nil, status.Errorf(codes.FailedPrecondition, "multiple agents require a Ceph pool: %s", pool)
-		}
+	// An unreachable ZFS host could contain an earlier attempt.
+	live, _, down := c.scanPool(pool)
+	if len(down) > 0 {
+		return nil, status.Errorf(codes.Unavailable, "pool %s: %s", pool, strings.Join(down, ", "))
 	}
 	var existing *located
-	for _, v := range vs {
-		if len(c.servers[pool]) > 1 && v.Backend != "ceph" {
-			return nil, status.Errorf(codes.FailedPrecondition, "multiple agents require a Ceph pool: %s", pool)
+	counts := map[string]int{}
+	for _, l := range live {
+		counts[l.b.node]++
+		if l.v.Name == name {
+			if existing != nil {
+				return nil, status.Errorf(codes.FailedPrecondition, "%s exists on multiple hosts", name)
+			}
+			copy := l
+			existing = &copy
 		}
-		if v.Name == name && v.State != stateMigrated {
-			existing = &located{b, v}
+	}
+	nodes := make([]string, 0, len(c.servers[pool]))
+	for node := range c.servers[pool] {
+		nodes = append(nodes, node)
+	}
+	sort.Strings(nodes)
+	if len(nodes) > 0 {
+		b = nil
+	}
+	for _, node := range nodes {
+		candidate := c.servers[pool][node]
+		if _, err := candidate.list(); err != nil {
+			continue
 		}
+		if b == nil || counts[node] < counts[b.node] || (counts[node] == counts[b.node] && node < b.node) {
+			b = candidate
+		}
+	}
+	if b == nil {
+		return nil, status.Errorf(codes.Unavailable, "pool %s has no reachable agent", pool)
 	}
 	if existing != nil {
 		if existing.v.Environment != environment {

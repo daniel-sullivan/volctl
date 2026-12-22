@@ -3,8 +3,6 @@ package main
 import (
 	"context"
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"strings"
 	"testing"
 
@@ -46,7 +44,7 @@ func TestNodeServerResolver(t *testing.T) {
 	}
 }
 
-func TestEmptyZFSRejectsMultipleAgents(t *testing.T) {
+func TestEmptyZFSAllowsMultipleAgents(t *testing.T) {
 	dc := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
 	var args string
 	dc.PrependReactor("create", "volctloperations", func(a ktesting.Action) (bool, runtime.Object, error) {
@@ -58,6 +56,9 @@ func TestEmptyZFSRejectsMultipleAgents(t *testing.T) {
 	})
 	dc.PrependReactor("get", "volctloperations", func(a ktesting.Action) (bool, runtime.Object, error) {
 		out := "[]"
+		if strings.HasPrefix(args, "create ") {
+			out = "vol-ab"
+		}
 		if strings.HasPrefix(args, "locate-zfs-attachment") {
 			out = "missing"
 		}
@@ -66,8 +67,66 @@ func TestEmptyZFSRejectsMultipleAgents(t *testing.T) {
 	b := &volctl{name: "pool", node: "a", ops: &opClient{dc: dc}}
 	c := &controller{defaultPool: "pool", backends: map[string]*volctl{"pool": b}, servers: map[string]map[string]*volctl{"pool": {"a": b, "b": b}}}
 	_, err := c.CreateVolume(context.Background(), &csi.CreateVolumeRequest{Name: "test", VolumeCapabilities: []*csi.VolumeCapability{{AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}}, AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER}}}})
-	if status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("expected rejection, got %v", err)
+	if err != nil {
+		t.Fatalf("create failed: %v", err)
+	}
+}
+
+func TestQualifiedMigrationBackend(t *testing.T) {
+	a := &volctl{name: "pool", node: "a"}
+	b := &volctl{name: "pool", node: "b"}
+	c := &controller{backends: map[string]*volctl{"pool": a}, servers: map[string]map[string]*volctl{"pool": {"a": a, "b": b}}}
+	if c.migrationBackend("pool@b") != b || c.migrationBackend("pool@a") != a || c.migrationBackend("pool@missing") != nil {
+		t.Fatal("qualified migration target does not select the requested host")
+	}
+}
+
+func TestSharedZFSPoolPlacementAndDiscovery(t *testing.T) {
+	dc := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	var args, host, createdOn string
+	dc.PrependReactor("create", "volctloperations", func(a ktesting.Action) (bool, runtime.Object, error) {
+		o := a.(ktesting.CreateAction).GetObject().(*unstructured.Unstructured).DeepCopy()
+		v, _, _ := unstructured.NestedStringSlice(o.Object, "spec", "args")
+		args = strings.Join(v, " ")
+		host, _, _ = unstructured.NestedString(o.Object, "spec", "host")
+		if strings.HasPrefix(args, "create ") {
+			createdOn = host
+		}
+		o.SetName("op")
+		return true, o, nil
+	})
+	dc.PrependReactor("get", "volctloperations", func(a ktesting.Action) (bool, runtime.Object, error) {
+		out := "[]"
+		if strings.HasPrefix(args, "locate-zfs-attachment") {
+			out = "missing"
+		}
+		if strings.HasPrefix(args, "create ") {
+			out = "vol-bb"
+		}
+		if args == "list --json" && host == "a" {
+			out = "[{\"id\":\"vol-aa\",\"name\":\"existing\",\"size\":1073741824,\"state\":\"available\"}]"
+		}
+		if args == "list --json" && host == "b" && createdOn != "" {
+			out = "[{\"id\":\"vol-bb\",\"name\":\"new\",\"size\":1073741824,\"state\":\"available\"}]"
+		}
+		return true, &unstructured.Unstructured{Object: map[string]any{"metadata": map[string]any{"name": "op"}, "status": map[string]any{"phase": phaseDone, "output": out}}}, nil
+	})
+	a := &volctl{name: "pool", node: "a", ops: &opClient{dc: dc}}
+	b := &volctl{name: "pool", node: "b", ops: a.ops}
+	c := &controller{defaultPool: "pool", order: []string{"pool"}, backends: map[string]*volctl{"pool": a}, servers: map[string]map[string]*volctl{"pool": {"a": a, "b": b}}}
+	req := &csi.CreateVolumeRequest{Name: "new", VolumeCapabilities: []*csi.VolumeCapability{{AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}}, AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER}}}}
+	if _, err := c.CreateVolume(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if createdOn != "b" {
+		t.Fatalf("volume created on %q, want b", createdOn)
+	}
+	got, _, err := c.locate(func(v vol) bool { return v.ID == "vol-bb" })
+	if err != nil || got == nil || got.b.node != "b" {
+		t.Fatalf("location = %+v, %v", got, err)
+	}
+	if _, err := c.CreateVolume(context.Background(), req); err != nil {
+		t.Fatalf("retry: %v", err)
 	}
 }
 

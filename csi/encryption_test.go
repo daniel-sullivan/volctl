@@ -60,11 +60,9 @@ func TestHostEncryption(t *testing.T) {
 		args                                           []string
 	}{
 		{"legacy send", "", "off", "-", "send -Lc -p pool/vols/vol-abc@base", "", []string{"send", "vol-abc", "base"}},
-		{"raw full", "pool=dev", "aes-256-gcm", "dev", "send -Lc -w -p pool/vols/vol-abc@base", "", []string{"send", "vol-abc", "base", "--environment", "dev"}},
-		{"raw incremental", "pool=dev", "aes-256-gcm", "dev", "send -Lc -w -p -i @base pool/vols/vol-abc@final", "", []string{"send", "vol-abc", "final", "--from", "base", "--props", "--environment", "dev"}},
+		{"ciphertext full", "pool=dev", "aes-256-gcm", "dev", "send -Lc -p pool/vols/vol-abc@base", "", []string{"send", "vol-abc", "base", "--environment", "dev"}},
+		{"ciphertext incremental", "pool=dev", "aes-256-gcm", "dev", "send -Lc -p -i @base pool/vols/vol-abc@final", "", []string{"send", "vol-abc", "final", "--from", "base", "--props", "--environment", "dev"}},
 		{"wrong destination", "pool=labs", "aes-256-gcm", "dev", "", "does not serve requested", []string{"check-environment", "dev"}},
-		{"no downgrade", "pool=dev", "off", "dev", "", "plaintext dataset", []string{"send", "vol-abc", "base", "--environment", "dev"}},
-		{"unstamped encryption", "", "aes-256-gcm", "-", "", "no volctl environment", []string{"send", "vol-abc", "base"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

@@ -25,17 +25,17 @@
 #   volctl recv VOL [--environment ENV]   receive a migrated (not served) copy
 #   volctl snaps VOL                VOL's snapshot names, oldest first
 #   volctl unsnap VOL SNAP          destroy VOL@SNAP
-#   volctl backup VOL SNAP          stream an encrypted Ceph snapshot to stdout
-#   volctl restore < stream        restore an encrypted Ceph backup into a new volume
+#   volctl backup VOL SNAP          stream a snapshot to stdout
+#   volctl restore < stream         restore a backup into a new volume
+#   volctl resize VOL SIZE          grow a ZFS volume
 #
 # Per host: /etc/volctl.conf (or VOLCTL_CONFIG_FILE) may set VOLCTL_POOL and VOLCTL_ADDR (both required), and
 # VOLCTL_POOLS for a host serving several pools (default: VOLCTL_POOL). VOLCTL_SELECT=<pool> in
 # the environment picks one of them for a command (the volctl-agent sets it per operation);
 # without it, reconcile and reap run for every pool and other commands use the first.
-# VOLCTL_ENCRYPTED_POOLS="pool=environment ..." opts pools into native encryption.
+# VOLCTL_ENCRYPTED_POOLS="pool=environment ..." opts pools into LUKS2 encryption.
 # VOLCTL_LISTENERS="owner=port@ipv4 ..." selects distinct NVMe/TCP listeners by owner.
 # Unlisted owners use configfs port 1 and VOLCTL_ADDR; TCP port is always 4420.
-# VOLCTL_ZFS_DISABLE_COMPRESSION_DEDUP=1 sets both off on new and received ZFS volumes.
 # VOLCTL_CEPH_POOLS="pool=owner:environment ..." selects encrypted RBD for listed pools.
 # Migration between hosts (zfs send/recv) is driven by the volctl-csi migrator (PVC annotation volctl.yatabe.network/pool); volume ids and NQNs
 # stay the same, so Kubernetes PVs never change.
@@ -131,53 +131,12 @@ key_location() {
 	printf 'file://%s\n' "$path"
 }
 
-volume_environment() {
-	local ds=$VOLROOT/$1 encryption mark
-	encryption=$(zprop encryption "$ds") || die "cannot read encryption for $ds"
-	mark=$(zprop "$P:environment" "$ds") || die "cannot read environment for $ds"
-	case "$encryption:$mark" in
-		off:-) ;; # legacy plaintext
-		off:*) die "plaintext dataset $ds has an encryption environment";;
-		*:-) die "encrypted dataset $ds has no volctl environment";;
-		*) printf '%s\n' "$mark";;
-	esac
-}
+volume_environment() { prop "$1" environment; }
 
 check_volume_environment() {
 	local actual
 	actual=$(volume_environment "$1") || exit 1
 	require_environment "$actual"
-}
-
-unlock_dataset() { # dataset [verify|check]: the key is loaded on the encryption root
-	local ds=$1 root location ks current
-	root=$(zprop encryptionroot "$ds") || die "cannot find encryption root for $ds"
-	[ -n "$root" ] && [ "$root" != - ] || die "$ds is not encrypted"
-	[ "$(zprop keyformat "$root")" = raw ] || die "encryption root $root must use keyformat=raw"
-	location=$(key_location) || exit 1
-	ks=$(zprop keystatus "$root") || die "cannot read key status for $root"
-	case "$ks:${2:-}" in
-		available:check|unavailable:check|available:verify)
-			zfs load-key -n -L "$location" "$root" >/dev/null || die "wrong key for $root";;
-		available:*) ;;
-		unavailable:*) zfs load-key -L "$location" "$root" >/dev/null || die "cannot unlock $root";;
-		*) die "unexpected key status '$ks' for $root";;
-	esac
-	# Raw receives may have the source path or prompt. Only change keylocation on a root
-	# we manage, not one provisioned by the administrator for an encrypted parent.
-	if [ "$root" = "$ds" ] && [ "$ds" != "$VOLROOT" ]; then
-		current=$(zprop keylocation "$root") || die "cannot get key location for $root"
-		[ "$current" = "$location" ] || zfs set keylocation="$location" "$root" || die "cannot set key location for $root"
-	fi
-}
-
-unlock_parent() {
-	PARENT_ENCRYPTION=$(zprop encryption "$VOLROOT") || die "cannot read parent encryption"
-	if [ "$PARENT_ENCRYPTION" != off ]; then
-		[ -n "$ENVIRONMENT" ] || die "encrypted parent requires a configured environment"
-		unlock_dataset "$VOLROOT" verify
-		[ "$(zprop mounted "$VOLROOT")" = yes ] || zfs mount "$VOLROOT" || die "cannot mount $VOLROOT"
-	fi
 }
 
 allow_host() {
@@ -201,7 +160,6 @@ ttl_secs() { # 30m / 12h / 7d / 3600
 
 init_root() {
 	zfs list -H "$VOLROOT" >/dev/null 2>&1 || zfs create -o mountpoint="$VOLROOT_MNT" "$VOLROOT" || die "cannot create $VOLROOT"
-	unlock_parent
 	zfs list -H "$IMGROOT" >/dev/null 2>&1 || zfs create -o mountpoint=none "$IMGROOT" || die "cannot create $IMGROOT"
 	touch "$VOLROOT_MNT/events.log"
 }
@@ -264,12 +222,9 @@ nvmet_other_port() {
 	return 1
 }
 
-nvmet_publish() { # vol host — idempotent
-	local v=$1 h=$2 dev=/dev/zvol/$VOLROOT/$1 i
-	check_volume_environment "$v"
-	allow_host "$h"
-	[ -z "$ENVIRONMENT" ] || activate_volume "$v"
-	nvmet_up
+zvol_device() {
+	local dev=/dev/zvol/$VOLROOT/$1 i
+	zfs set volmode=full "$VOLROOT/$1" || return 1
 	# whole seconds: busybox sleep takes no fractions. udev occasionally drops a new
 	# zvol's add event, leaving no /dev/zvol link: re-run the zvol events after a few seconds.
 	for i in $(seq 20); do
@@ -277,7 +232,20 @@ nvmet_publish() { # vol host — idempotent
 		[ "$i" = 4 ] && command -v udevadm >/dev/null && { udevadm trigger --action=add --subsystem-match=block --sysname-match='zd*'; udevadm settle -t 10; }
 		sleep 1
 	done
-	[ -e "$dev" ] || die "$dev did not appear"
+	[ -e "$dev" ] || return 1
+	printf '%s\n' "$dev"
+}
+
+nvmet_publish() { # vol host — idempotent
+	local v=$1 h=$2 dev
+	check_volume_environment "$v"
+	allow_host "$h"
+	dev=$(zvol_device "$v") || die "zvol device did not appear"
+	if [ -n "$ENVIRONMENT" ]; then
+		volume_crypto_verify "$v" "$dev" || die "wrong key or invalid LUKS2 volume"
+		dev=$(volume_crypto_open "$v" "$dev") || die "cannot open encrypted volume"
+	fi
+	nvmet_up
 	nvmet_publish_device "$v" "$h" "$dev"
 }
 
@@ -351,13 +319,7 @@ class_zfs_opts() { # scratch: crash-unsafe but fast; persistent: flushes honoure
 }
 
 # Only emit fixed argument words. Callers intentionally split these options.
-zfs_write_policy() {
-	if [ "${VOLCTL_ZFS_DISABLE_COMPRESSION_DEDUP:-}" = 1 ]; then
-		echo '-o compression=off -o dedup=off'
-	elif [ "$1" = create ]; then
-		echo '-o compression=lz4'
-	fi
-}
+zfs_write_policy() { echo '-o compression=off -o dedup=off'; }
 
 stamp_new() { # vol origin
 	local v=$1 t; t=$(now)
@@ -367,33 +329,33 @@ stamp_new() { # vol origin
 
 cmd_create() {
 	SIZE=$1; shift 2>/dev/null; [ -n "$SIZE" ] || die "usage: create SIZE [opts]"
-	local REQUEST_ENV= v location
+	local REQUEST_ENV= v raw dev
 	parse_opts "$@"; require_environment "$REQUEST_ENV"; init_root
 	v=$(newid)
 	if [ -n "$ENVIRONMENT" ]; then
-		set -- -o "$P:environment=$ENVIRONMENT"
-		if [ "$PARENT_ENCRYPTION" = off ]; then
-			location=$(key_location) || exit 1
-			set -- "$@" -o encryption=on -o keyformat=raw -o keylocation="$location"
-		fi
+		volume_crypto_check || die "encryption key unavailable"
+		SIZE=$(numfmt --from=iec -- "$SIZE") || die "invalid volume size"
+		raw=$(volume_crypto_raw_size "$SIZE") || die "invalid volume size"
 	else
-		set --
+		raw=$SIZE
 	fi
-	zfs create -s -V "$SIZE" -o volblocksize=16k $(zfs_write_policy create) $(class_zfs_opts) "$@" "$VOLROOT/$v" || die "zfs create failed"
+	zfs create -s -V "$raw" -o volblocksize=16k $(zfs_write_policy create) $(class_zfs_opts) "$VOLROOT/$v" || die "zfs create failed"
+	if [ -n "$ENVIRONMENT" ]; then
+		setp "$v" environment="$ENVIRONMENT" || die "cannot set environment"
+		dev=$(zvol_device "$v") && volume_crypto_format "$v" "$dev" || { zfs destroy "$VOLROOT/$v"; die "cannot format encrypted volume"; }
+	fi
 	stamp_new "$v" "new" || { zfs destroy "$VOLROOT/$v"; die "cannot set properties"; }
 	event "$v" create "size=$SIZE class=$CLASS lifecycle=$LIFECYCLE name=${NAME:-}"
 	echo "$v"
 }
 
 cmd_clone() {
-	local src=$1 REQUEST_ENV= encryption; shift 2>/dev/null
+	local src=$1 REQUEST_ENV=; shift 2>/dev/null
 	case "$src" in *@*) ;; *) die "usage: clone IMAGE@SNAP [opts]";; esac
 	parse_opts "$@"; require_environment ""; [ -z "$REQUEST_ENV" ] || die "encrypted clones are not supported"
 	init_root
 	[ "$(zprop "$P:owner" "$IMGROOT/${src%@*}")" = "$OWNER" ] || die "image is not owned by $OWNER"
 	zfs list -H -t snapshot "$IMGROOT/$src" >/dev/null 2>&1 || die "no such image snapshot $IMGROOT/$src"
-	encryption=$(zprop encryption "$IMGROOT/${src%@*}") || die "cannot inspect image encryption"
-	[ "$encryption" = off ] || die "encrypted image clones are not supported"
 	local v; v=$(newid)
 	zfs clone $(zfs_write_policy clone) $(class_zfs_opts) "$IMGROOT/$src" "$VOLROOT/$v" || die "zfs clone failed"
 	[ -n "$SIZE" ] && { zfs set volsize="$SIZE" "$VOLROOT/$v" || { zfs destroy "$VOLROOT/$v"; die "resize failed"; }; }
@@ -417,6 +379,7 @@ cmd_attach() {
 cmd_detach() {
 	local v=$1; need_vol "$v"
 	nvmet_unpublish "$v" || die "cannot unpublish $v"
+	[ -z "$ENVIRONMENT" ] || volume_crypto_close "$v" || die "cannot close encrypted volume"
 	local h; h=$(prop "$v" host)
 	setp "$v" state=available host= attached= detached="$(now)"
 	event "$v" detach "host=$h"
@@ -429,6 +392,7 @@ cmd_delete() {
 		[ -n "$FORCE" ] || die "$v is attached; detach first or use --force"
 		nvmet_unpublish "$v" || die "cannot unpublish $v"
 	fi
+	[ -z "$ENVIRONMENT" ] || volume_crypto_close "$v" || die "cannot close encrypted volume"
 	zfs destroy -r "$VOLROOT/$v" || die "zfs destroy failed (dependent clones?)"
 	event "$v" delete "${FORCE:+forced}"
 }
@@ -443,11 +407,6 @@ cmd_image_create() { # NAME FROM-VOL: full copy via send|recv, so the image neve
 	local n=$1 v=$2; need_vol "$v"; [ -n "$n" ] || die "usage: image-create NAME FROM-VOL"
 	require_environment ""
 	check_volume_environment "$v"
-	if zfs list -H "$IMGROOT" >/dev/null 2>&1; then
-		[ "$(zprop encryption "$IMGROOT")" = off ] || die "encrypted image roots are not supported"
-	else
-		[ "$(zprop encryption "$POOL")" = off ] || die "encrypted image roots are not supported"
-	fi
 	init_root
 	zfs list -H "$IMGROOT/$n" >/dev/null 2>&1 && die "image $n exists"
 	local tmp=img-$(now)
@@ -480,6 +439,7 @@ vol_rows() { # vol|size|used|class|state|host|lifecycle|created|expires|name|ori
 			fi
 			[ "$expires" != - ] && [ "$expires" -le "$t" ] && state=expired
 		fi
+		[ "$env" = - ] || size=$((size - VOLUME_CRYPTO_OFFSET))
 		printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$v" "$size" "$used" "$class" "$state" "$host" "$lc" "$created" "$expires" "$tag" "$origin" "$env"
 	done
 }
@@ -521,7 +481,7 @@ cmd_images() {
 
 cmd_show() {
 	local v=$1; need_vol "$v"
-	zfs get -H -o property,value all "$VOLROOT/$v" | grep -E "^($P:|encryption|keyformat|keylocation|keystatus|volsize|used|referenced|volblocksize|sync|compressratio|origin|creation)"
+	zfs get -H -o property,value all "$VOLROOT/$v" | grep -E "^($P:|volsize|used|referenced|volblocksize|sync|compressratio|origin|creation)"
 	echo "nqn	$(nqn "$v")"
 	echo "published	$(published "$v" && echo yes || echo no)"
 }
@@ -538,9 +498,9 @@ cmd_reap() {
 			orphaned)
 				# never-attached volumes get a grace period after creation
 				[ -z "$(prop "$v" detached)" ] && [ $((t - created)) -lt $GRACE ] && continue
-				zfs destroy -r "$VOLROOT/$v" && event "$v" reap "delete-on-detach" ;;
+				{ [ -z "$ENVIRONMENT" ] || volume_crypto_close "$v"; } && zfs destroy -r "$VOLROOT/$v" && event "$v" reap "delete-on-detach" ;;
 			expired)
-				zfs destroy -r "$VOLROOT/$v" && event "$v" reap "ttl expired" ;;
+				{ [ -z "$ENVIRONMENT" ] || volume_crypto_close "$v"; } && zfs destroy -r "$VOLROOT/$v" && event "$v" reap "ttl expired" ;;
 		esac
 	done
 }
@@ -566,7 +526,7 @@ cmd_adopt() { # VOL: a copy received from another host becomes the live volume h
 }
 
 cmd_send() { # VOL SNAP [--from BASE] [--props] [--environment ENV]
-	local v=$1 s=$2 from= props=-p raw= requested=; need_vol "$v"; [ -n "$s" ] || die "usage: send VOL SNAP [--from BASE] [--props] [--environment ENV]"
+	local v=$1 s=$2 from= props=-p requested=; need_vol "$v"; [ -n "$s" ] || die "usage: send VOL SNAP [--from BASE] [--props] [--environment ENV]"
 	shift 2
 	while [ $# -gt 0 ]; do
 		case "$1" in
@@ -578,8 +538,7 @@ cmd_send() { # VOL SNAP [--from BASE] [--props] [--environment ENV]
 	done
 	require_environment "$requested"
 	check_volume_environment "$v"
-	[ -z "$ENVIRONMENT" ] || raw=-w
-	exec zfs send -Lc $raw $props ${from:+-i "@$from"} "$VOLROOT/$v@$s"
+	exec zfs send -Lc $props ${from:+-i "@$from"} "$VOLROOT/$v@$s"
 }
 
 cmd_recv() { # VOL < stream: a copy that is never served until `adopt`
@@ -599,19 +558,10 @@ cmd_recv() { # VOL < stream: a copy that is never served until `adopt`
 		check_volume_environment "$v"
 	fi
 	init_root
-	if [ -n "$ENVIRONMENT" ]; then
-		# Never expose a device during receive. Unlock/verify the raw wrapping key before
-		# reporting success; adoption/attach make the local zvol device available later.
-		zfs recv -F -u -o "$P:state=migrated" -o "$P:environment=$ENVIRONMENT" -o volmode=none $(zfs_write_policy recv) "$ds" || die "zfs raw recv failed"
-		need_vol "$v"
-		check_volume_environment "$v"
-		[ -n "$existing" ] || [ "$(zprop encryptionroot "$ds")" = "$ds" ] || die "$ds was not received as a raw encrypted root"
-		unlock_dataset "$ds" check
-	else
-		zfs recv -F -u -o "$P:state=migrated" -o volmode=none $(zfs_write_policy recv) "$ds" || die "zfs recv failed"
-		need_vol "$v"
-		check_volume_environment "$v"
-	fi
+	zfs recv -F -u -o "$P:state=migrated" -o volmode=none $(zfs_write_policy recv) "$ds" || die "zfs recv failed"
+	need_vol "$v"
+	check_volume_environment "$v"
+	[ -z "$ENVIRONMENT" ] || activate_volume "$v"
 	event "$v" recv "$(zfs list -H -t snapshot -o name -s createtxg "$VOLROOT/$v" | tail -1 | sed 's/.*@//')"
 }
 
@@ -619,7 +569,7 @@ cmd_check_received() { # VOL ENV: before fencing the workload or retiring the so
 	local v=$1; need_vol "$v"; require_environment "$2"
 	[ -n "$ENVIRONMENT" ] && [ "$(prop "$v" state)" = migrated ] || die "$v is not an encrypted migration copy"
 	check_volume_environment "$v"
-	unlock_dataset "$VOLROOT/$v" check
+	activate_volume "$v"
 }
 
 cmd_check_environment() {
@@ -628,16 +578,42 @@ cmd_check_environment() {
 	key_location >/dev/null || exit 1
 }
 
-activate_volume() {
-	local ds=$VOLROOT/$1 mode
-	unlock_parent
-	unlock_dataset "$ds" "${2:-}"
-	mode=$(zprop volmode "$ds") || die "cannot get volmode for $ds"
-	# On Linux, load-key alone does not recreate zvol minors after a locked import.
-	# Re-enable a hidden or missing device only after loading the key.
-	if [ "$mode" = none ] || [ ! -b "/dev/zvol/$ds" ]; then
-		zfs set volmode=none "$ds" && zfs set volmode=full "$ds" || die "cannot activate $ds"
+cmd_resize() {
+	local v=$1 size=$2 raw mapper
+	need_vol "$v"; check_volume_environment "$v"
+	size=$(numfmt --from=iec -- "$size") || die "invalid volume size"
+	if [ -n "$ENVIRONMENT" ]; then
+		raw=$(volume_crypto_raw_size "$size") || die "invalid volume size"
+	else raw=$size; fi
+	[ "$raw" -ge "$(zprop volsize "$VOLROOT/$v")" ] || die "cannot shrink volume"
+	zfs set volsize="$raw" "$VOLROOT/$v" || die "cannot resize zvol"
+	if [ -n "$ENVIRONMENT" ]; then
+		mapper=$(_volume_crypto_mapper "$v") || die "invalid volume id"
+		if [ -e "/dev/mapper/$mapper" ]; then
+			cryptsetup resize "$mapper" || die "cannot resize LUKS mapping"
+		fi
 	fi
+}
+
+cmd_backup() {
+	[ $# -eq 2 ] || die "usage: backup VOL SNAP"
+	if [ -n "$ENVIRONMENT" ]; then cmd_send "$1" "$2" --environment "$ENVIRONMENT"
+	else cmd_send "$1" "$2"; fi
+}
+
+cmd_restore() {
+	[ $# -eq 0 ] || die "usage: restore < backup"
+	local v; v=$(newid)
+	if [ -n "$ENVIRONMENT" ]; then cmd_recv "$v" --environment "$ENVIRONMENT" >&2
+	else cmd_recv "$v" >&2; fi
+	cmd_adopt "$v"
+	printf '%s\n' "$v"
+}
+
+activate_volume() {
+	local dev
+	dev=$(zvol_device "$1") || die "cannot activate zvol"
+	volume_crypto_verify "$1" "$dev" || die "wrong key or invalid LUKS2 volume"
 }
 
 cmd_snaps() { local v=$1; need_vol "$v"; zfs list -H -t snapshot -o name -s createtxg "$VOLROOT/$v" | sed 's/.*@//'; }
@@ -729,6 +705,10 @@ case "$cmd" in reconcile|reap)
 		exit $rc
 	fi ;;
 esac
+CRYPTO_LIB=$(dirname "$0")/volctl-crypto
+[ -r "$CRYPTO_LIB" ] || CRYPTO_LIB=/usr/local/libexec/volctl/volctl-crypto
+[ -r "$CRYPTO_LIB" ] || die "encryption provider unavailable"
+. "$CRYPTO_LIB"
 if [ -n "$CEPH_SCOPE" ]; then
 	[ "$OWNER:$ENVIRONMENT" = "$CEPH_SCOPE" ] || die "pool $POOL is not served for this owner and encryption environment"
 	CEPH_LIB=$(dirname "$0")/volctl-ceph
@@ -738,8 +718,8 @@ if [ -n "$CEPH_SCOPE" ]; then
 	exit $?
 fi
 case "$cmd" in
-	list|images|show|events|send|snaps|check-environment) ;;   # read-only: no lock
-	create|clone|attach|detach|delete|snapshot|image-create|reap|reconcile|retire|adopt|recv|unsnap|check-received)
+	list|images|show|events|send|backup|snaps|check-environment) ;;   # read-only: no lock
+	create|clone|attach|detach|delete|snapshot|image-create|reap|reconcile|retire|adopt|recv|restore|resize|unsnap|check-received)
 		exec 9>"$LOCK"; flock -w 30 9 || die "another volctl is running" ;;
 	""|-h|--help|help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
 	*) die "unknown command '$cmd' (try volctl help)" ;;

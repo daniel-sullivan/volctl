@@ -57,6 +57,9 @@ and checked on receive; backups must preserve ZFS user properties.
 
 ## Encrypted volumes
 
+For migration to a specific host, use POOL@NODE in the pool annotation. This
+also supports moving between hosts whose ZFS pools have the same name.
+
 Agents select an environment independently of the pool. A legacy pool mapping
 remains available to direct commands that do not set `VOLCTL_ENVIRONMENT`:
 
@@ -64,37 +67,30 @@ remains available to direct commands that do not set `VOLCTL_ENVIRONMENT`:
 VOLCTL_ENCRYPTED_POOLS="dev-fast=dev dev-capacity=dev labs-fast=labs"
 ```
 
-On each pool host, provision the environment's 32-byte raw ZFS key as
-`/etc/volctl/keys/<environment>.key` (root-owned, mode 0400 or 0600). All eligible migration
-hosts in the same environment must have that environment's key; Dev and Labs must use
-different keys. Keep the key outside ZFS, distribute it separately from volctl, and back it
-up: a raw replica cannot be opened without it. Don't give hosts keys for environments they
-don't serve. Configure `/etc/volctl/hosts/<environment>` as a root-managed list of exact allowed
-NVMe initiator NQNs, one per line, with no NQN shared across environments. The host refuses
-unlisted initiators, including when restoring exports at boot. Run the environments on
-separate trusted initiators and isolate their NVMe/TCP networks: ZFS encryption protects
-storage and raw migration payloads, not NVMe/TCP traffic, nor does it authenticate an NQN.
+On each eligible host, provision the environment's 32-byte LUKS2 key at
+/etc/volctl/keys/<environment>.key (root-owned, mode 0400 or 0600). Each project
+uses its own key. Configure /etc/volctl/hosts/<environment> with allowed
+initiator NQNs, one per line, and isolate networks between untrusted projects.
+The NVMe export exposes the opened LUKS mapping; transport is plaintext.
 
-Use `parameters.environment: dev` and `parameters.pool: dev-fast` on the StorageClass
-(CLI: `volctl create SIZE --environment dev` with the matching pool selected). Deploy the
-updated CSI controller, agents, and host helper before enabling encrypted classes. Requests
-with a missing or mismatched environment fail on encrypted pools. If the pool's `vols`
-parent is already encrypted, it must use the same raw environment key and have the usual
-mountpoint; volctl loads the parent encryption root and lets new zvols inherit it. Otherwise,
-each new zvol is an encryption root. Encryption does not convert existing volumes.
+Use parameters.environment and parameters.pool on the StorageClass. ZFS and
+Ceph use the shared LUKS2 provider; ZFS stores ciphertext and disables compression
+and deduplication. Requested capacity excludes the LUKS header. Existing native
+ZFS encrypted volumes are not supported.
 
-Migration only works within the same environment. The full and incremental streams are both
-raw (`zfs send -w`). Raw receive can make an inherited zvol its own encryption root on the
-destination. The receiver checks the wrapping key locally before the migrator stops the
-workload; adoption loads the key and enables the zvol before it may be exported. The
-destination never receives key bytes over the migration connection. To run a disposable
-two-pool ZFS check: `sudo sh host/test-encryption.sh SRCPOOL DSTPOOL` on a Linux ZFS test host.
+ZFS send streams carry ciphertext and the LUKS header. Migration requires the same
+key on both hosts; the receiving host verifies it before adoption. Backup and
+restore use the same stream.
 
 Encrypted `image-create` and `clone` are rejected. In particular, the plaintext golden-image
 path cannot silently decrypt an encrypted volume. CSI already rejects clone and snapshot
 content sources for all volumes.
 
 ## Layout
+
+Repeat a pool name in the controller's backend list for each host offering that
+pool. The controller chooses the host with the fewest live ZFS volumes, breaking
+ties by node name, and locates that volume on its host for subsequent operations.
 
 - `host/` — volctl itself (POSIX sh), systemd units, installer.
 - `csi/` — volctl-csi, the CSI driver (controller, node and per-host agent modes; see `--help`).
@@ -187,7 +183,7 @@ pool, install the Ceph client config and owner-only CephX keyring at
 `/etc/volctl/ceph/<pool>/ceph.conf` and `/etc/volctl/ceph/<pool>/keyring`. The
 client ID is the volctl owner, and the CephX caps must be scoped to the pool.
 Install `volctl-ceph` alongside `volctl`, the Ceph encryption hooks at
-`/usr/local/libexec/volctl/ceph-crypto`, and make RBD, krbd, jq and cryptsetup
+`/usr/local/libexec/volctl/volctl-crypto`, and make RBD, krbd, jq and cryptsetup
 available on the physical target. Use the existing owner and environment host
 NQN allowlists, with both containing every authorized workload node's NQN.
 
@@ -216,7 +212,7 @@ volume. Select the pool and matching owner through `VOLCTL_SELECT` and
 ## Releases
 
 Each `v*` tag publishes a GitHub release with the host files as assets:
-`volctl`, `volctl-ceph`, `volctl-ceph-backup`, `ceph-crypto`, the systemd
+`volctl`, `volctl-ceph`, `volctl-ceph-backup`, `volctl-crypto`, the systemd
 units and `SHA256SUMS`. Fetch them from
 `https://github.com/daniel-sullivan/volctl/releases/download/<tag>/<file>`, for
 example with Ansible `get_url` and

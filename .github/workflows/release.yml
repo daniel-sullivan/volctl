@@ -37,7 +37,7 @@ jobs:
       - name: Stage host scripts
         run: |
           mkdir dist
-          cp host/volctl host/volctl-ceph host/volctl-ceph-backup host/ceph-crypto host/systemd/volctl-* dist/
+          cp host/volctl host/volctl-ceph host/volctl-ceph-backup host/volctl-crypto host/systemd/volctl-* dist/
       - name: Build CSI binary and checksum combined assets
         working-directory: csi
         env:
@@ -53,7 +53,7 @@ jobs:
         run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
 
   ghcr:
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_ghcr && github.ref == 'refs/tags/v0.1.1'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' && inputs.publish_ghcr && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: read

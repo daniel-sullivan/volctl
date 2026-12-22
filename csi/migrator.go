@@ -200,14 +200,14 @@ func (m *migrator) reconcile(ctx context.Context, key string) error {
 	if l == nil {
 		return fmt.Errorf("%s has no live copy", id)
 	}
-	cur := l.b.name
+	cur := l.b.name + "@" + l.b.node
 	if a[annCurrent] != cur && a[annPhase] == "" {
 		_ = m.patch(pvc, map[string]*string{annCurrent: sp(cur)})
 	}
 	want := a[annPool]
 	switch a[annPhase] {
 	case "":
-		if want == "" || want == cur {
+		if want == "" || want == cur || want == l.b.name {
 			if m.holding(ctx, pvc) { // left by an interrupted run
 				_ = m.release(ctx, pvc)
 			}
@@ -216,7 +216,8 @@ func (m *migrator) reconcile(ctx context.Context, key string) error {
 			}
 			return nil
 		}
-		if m.c.backends[want] == nil {
+		destination := m.c.migrationBackend(want)
+		if destination == nil {
 			m.warn(pvc, "UnknownPool", fmt.Sprintf("pool %q does not exist (have %s)", want, strings.Join(m.c.order, ", ")))
 			return nil
 		}
@@ -239,7 +240,7 @@ func (m *migrator) reconcile(ctx context.Context, key string) error {
 			m.rec.Eventf(pvc, corev1.EventTypeNormal, "MigrationCancelled", "move of %s to %s cancelled; it stays on %s", id, to, cur)
 			return m.patch(pvc, map[string]*string{annPhase: nil, annTo: nil, annSnap: nil, annStarted: nil})
 		}
-		return m.copying(ctx, key, pvc, id, l.b, m.c.backends[to], a[annSnap])
+		return m.copying(ctx, key, pvc, id, l.b, m.c.migrationBackend(to), a[annSnap])
 	case phaseFenced:
 		return m.fence(ctx, key, pvc, pv, id, l.b)
 	case phaseSwitch:
@@ -300,7 +301,7 @@ func (m *migrator) copying(ctx context.Context, key string, pvc *corev1.Persiste
 func (m *migrator) fence(ctx context.Context, key string, pvc *corev1.PersistentVolumeClaim, pv *corev1.PersistentVolume, id string, src *volctl) error {
 	if sv, err := find(src, id); err != nil || sv == nil {
 		return m.fail(pvc, phaseFenced, fmt.Errorf("source copy missing: %v", err))
-	} else if err := checkReceived(m.c.backends[pvc.Annotations[annTo]], id, sv.Environment); err != nil {
+	} else if err := checkReceived(m.c.migrationBackend(pvc.Annotations[annTo]), id, sv.Environment); err != nil {
 		return m.fail(pvc, phaseFenced, err)
 	}
 	if err := m.hold(ctx, pvc); err != nil {
@@ -352,14 +353,17 @@ func (m *migrator) fence(ctx context.Context, key string, pvc *corev1.Persistent
 
 func (m *migrator) switchOver(ctx context.Context, pvc *corev1.PersistentVolumeClaim, pv *corev1.PersistentVolume, id, snap string) error {
 	to := pvc.Annotations[annTo]
-	dst := m.c.backends[to]
+	dst := m.c.migrationBackend(to)
 	if dst == nil {
 		return m.fail(pvc, phaseSwitch, fmt.Errorf("unknown pool %s", to))
 	}
 	// the source is whichever other pool holds a copy with our snapshots
 	var src *volctl
-	for _, n := range m.c.order {
-		if b := m.c.backends[n]; n != to {
+	for _, agents := range m.c.servers {
+		for _, b := range agents {
+			if b == dst {
+				continue
+			}
 			if ss, err := snapsOf(b, id); err == nil && contains(ss, snap+"-1") {
 				src = b
 			}
@@ -412,7 +416,7 @@ func (m *migrator) switchOver(ctx context.Context, pvc *corev1.PersistentVolumeC
 	summary := fmt.Sprintf("%s -> %s at %s (final %s, %s total)", src.name, dst.name,
 		time.Now().UTC().Format(time.RFC3339), human(n), time.Since(started).Round(time.Second))
 	if err := m.patch(pvc, map[string]*string{annPhase: nil, annTo: nil, annSnap: nil, annStarted: nil,
-		annCurrent: sp(dst.name), annLast: sp(summary), annError: nil}); err != nil {
+		annCurrent: sp(dst.name + "@" + dst.node), annLast: sp(summary), annError: nil}); err != nil {
 		return err
 	}
 	if err := m.release(ctx, pvc); err != nil {
@@ -526,6 +530,15 @@ func (m *migrator) sweep(ctx context.Context) {
 }
 
 // --- helpers ----------------------------------------------------------------------------------
+
+// A qualified pool@node identifies a ZFS pool on a particular host.
+func (c *controller) migrationBackend(target string) *volctl {
+	pool, node, qualified := strings.Cut(target, "@")
+	if qualified {
+		return c.servers[pool][node]
+	}
+	return c.backends[pool]
+}
 
 func snapsOf(b *volctl, id string) ([]string, error) {
 	v, err := find(b, id)

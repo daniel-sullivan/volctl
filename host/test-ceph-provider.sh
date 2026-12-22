@@ -74,7 +74,7 @@ ceph_need_vol() { :; }
 ceph_store() { die "detach wrote metadata"; }
 NVMET=/nonexistent
 nvmet_unpublish() { printf 'unpublish\n'; [ "$unpublish_ok" = yes ]; }
-ceph_crypto_close() { printf 'close\n'; }
+volume_crypto_close() { printf 'close\n'; }
 ceph_unmap() { printf 'unmap\n'; }
 ceph_log() { :; }
 unpublish_ok=no
@@ -87,12 +87,12 @@ unmap' ]
 
 # Failure releases only the mapping acquired by this attempt.
 allow_host() { :; }
-_ceph_crypto_mapper() { printf '%s\n' test-missing-mapper; }
+_volume_crypto_mapper() { printf '%s\n' test-missing-mapper; }
 ceph_mapped() { printf '%s\n' "$prior_map"; }
 ceph_map() { printf '%s\n' /dev/rbd1; }
-ceph_crypto_open() { return 1; }
+volume_crypto_open() { return 1; }
 nvmet_unpublish() { printf '%s\n' unpublish; }
-ceph_crypto_close() { printf '%s\n' close; }
+volume_crypto_close() { printf '%s\n' close; }
 ceph_unmap() { printf '%s\n' unmap; }
 prior_map=
 if trace=$(ceph_publish "$v" "$host"); then die "failed open accepted"; fi

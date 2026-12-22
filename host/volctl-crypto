@@ -1,0 +1,80 @@
+# Shared LUKS2 provider for ZFS zvols and Ceph RBD images.
+#
+# Each encrypted volume is a LUKS2 container. The key is the environment's 32-byte key
+# at $CONF_DIR/keys/$ENVIRONMENT.key; cryptsetup reads it from there and this file
+# never copies it. An image formatted for one environment cannot be opened with another
+# environment's key.
+#
+#   volume_crypto_check              the environment key is present and root-only
+#   volume_crypto_raw_size BYTES     backing bytes holding BYTES of plaintext
+#   volume_crypto_format VOL DEV     write a new LUKS2 header to DEV
+#   volume_crypto_open VOL DEV       open DEV; print the plaintext device
+#   volume_crypto_close VOL          close VOL's plaintext device if it is open
+#   volume_crypto_verify VOL DEV     DEV has volctl's LUKS2 layout and opens with the key
+#   _volume_crypto_mapper VOL        device-mapper name of VOL's plaintext device
+
+# The data segment starts after the LUKS2 header and keyslots (cryptsetup's default
+# 16 MiB), pinned so restore can predict an image's size across cryptsetup versions.
+VOLUME_CRYPTO_OFFSET=16777216
+VOLUME_CRYPTO_ALIGN=1048576 # volumes are whole MiB
+VOLUME_CRYPTO_MAPPER=/dev/mapper
+
+volume_crypto_key() {
+	local location
+	location=$(key_location) || return 1
+	printf '%s\n' "${location#file://}"
+}
+_volume_crypto_mapper() {
+	case "$1" in vol-*) ;; *) return 1;; esac
+	case "$1" in vol-) return 1;; esac
+	case "$(printf '%s' "$1" | cut -c5-)" in *[!0-9a-f]*) return 1;; esac
+	printf 'volctl-%s\n' "$1"
+}
+volume_crypto_check() { volume_crypto_key >/dev/null; }
+
+volume_crypto_raw_size() {
+	case "$1" in ''|0*|*[!0-9]*) return 1;; esac
+	printf '%s\n' "$(( ($1 + VOLUME_CRYPTO_ALIGN - 1) / VOLUME_CRYPTO_ALIGN * VOLUME_CRYPTO_ALIGN + VOLUME_CRYPTO_OFFSET ))"
+}
+
+volume_crypto_format() {
+	local key
+	_volume_crypto_mapper "$1" >/dev/null && [ -n "$2" ] || return 1
+	key=$(volume_crypto_key) || return 1
+	# The key is 256 random bits, so key stretching adds nothing. Argon2id's default
+	# second and up to 1 GiB per open would run for every volume while reconcile
+	# holds the host lock; PBKDF2 at its minimum keeps opens immediate.
+	cryptsetup luksFormat --batch-mode --type luks2 --offset "$((VOLUME_CRYPTO_OFFSET / 512))" \
+		--pbkdf pbkdf2 --pbkdf-force-iterations 1000 \
+		--key-file "$key" --keyfile-size 32 "$2" >/dev/null
+}
+
+volume_crypto_open() {
+	local name key backing
+	name=$(_volume_crypto_mapper "$1") && [ -n "$2" ] || return 1
+	if [ -e "$VOLUME_CRYPTO_MAPPER/$name" ]; then
+		# Reconcile republishes open volumes: accept only the mapping over this image.
+		backing=$(cryptsetup status "$name" | sed -n 's/^ *device: *//p') || return 1
+		[ "$(readlink -f "$backing")" = "$(readlink -f "$2")" ] || return 1
+	else
+		key=$(volume_crypto_key) || return 1
+		cryptsetup open --type luks2 --key-file "$key" --keyfile-size 32 "$2" "$name" >/dev/null || return 1
+	fi
+	printf '%s/%s\n' "$VOLUME_CRYPTO_MAPPER" "$name"
+}
+
+volume_crypto_close() {
+	local name
+	name=$(_volume_crypto_mapper "$1") || return 1
+	[ -e "$VOLUME_CRYPTO_MAPPER/$name" ] || return 0
+	cryptsetup close "$name"
+}
+
+volume_crypto_verify() {
+	local key
+	_volume_crypto_mapper "$1" >/dev/null && [ -n "$2" ] || return 1
+	key=$(volume_crypto_key) || return 1
+	cryptsetup luksDump --dump-json-metadata "$2" |
+		jq -e --arg offset "$VOLUME_CRYPTO_OFFSET" '.segments["0"] | .offset == $offset and .size == "dynamic"' >/dev/null || return 1
+	cryptsetup open --test-passphrase --type luks2 --key-file "$key" --keyfile-size 32 "$2"
+}

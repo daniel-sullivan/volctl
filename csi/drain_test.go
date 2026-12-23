@@ -13,6 +13,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 )
 
 func drainAttachment(name string) *storagev1.VolumeAttachment {
@@ -20,6 +22,35 @@ func drainAttachment(name string) *storagev1.VolumeAttachment {
 	return &storagev1.VolumeAttachment{
 		ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name + "-uid"), Annotations: map[string]string{"csi.alpha.kubernetes.io/node-id": "nqn." + name}},
 		Spec:       storagev1.VolumeAttachmentSpec{Attacher: driverName, NodeName: "guest-" + name, Source: storagev1.VolumeAttachmentSource{PersistentVolumeName: &pv}},
+	}
+}
+
+func TestUnpublishWithReusedPVName(t *testing.T) {
+	storage, ops := newFakeStorage("a")
+	storage.hosts["a"].vols["vol-ab"] = &fakeVol{state: "in-use", host: "nqn.old"}
+	va := drainAttachment("old")
+	now := metav1.Now()
+	va.DeletionTimestamp = &now
+	va.Finalizers = []string{"external-attacher/test"}
+	va.Status.Attached = true
+	pv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pv", UID: "current"}}
+	pv.Spec.CSI = &corev1.CSIPersistentVolumeSource{Driver: driverName, VolumeHandle: "vol-ab"}
+	c := zfsController(ops, []string{"a"}, pv, va)
+
+	// Kubernetes has replaced the PV, but the informer still sees its predecessor.
+	stale := pv.DeepCopy()
+	stale.UID, stale.Spec.CSI.VolumeHandle = "previous", "vol-cd"
+	index := cache.NewIndexer(cache.MetaNamespaceKeyFunc, nil)
+	if err := index.Add(stale); err != nil {
+		t.Fatal(err)
+	}
+	c.pvs = corelisters.NewPersistentVolumeLister(index)
+	_, err := c.ControllerUnpublishVolume(t.Context(), &csi.ControllerUnpublishVolumeRequest{VolumeId: "vol-ab", NodeId: "nqn.old"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(storage.exports, []string{"a:detach vol-ab nqn.old"}) {
+		t.Fatalf("successful unpublish sent %v; expected detach for the current PV", storage.exports)
 	}
 }
 

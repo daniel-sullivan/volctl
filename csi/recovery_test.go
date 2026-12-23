@@ -39,7 +39,7 @@ func TestStageGeneration(t *testing.T) {
 		prepare: func(string) error { return nil }, maps: func(context.Context, string) (idMap, idMap, error) { return idMap{}, idMap{}, nil },
 		connected: func(string) bool { return true }, connect: func(string, string) (string, error) {
 			calls++
-			if exec.Command("flock", "-n", a.lockPath+".vol-ab", "true").Run() == nil {
+			if exec.Command("flock", "-sn", a.lockPath+".vol-ab", "true").Run() == nil {
 				t.Error("retirement could interleave with connect")
 			}
 			return "", errors.New("connected")

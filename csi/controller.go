@@ -217,10 +217,10 @@ func (c *controller) attachment(ctx context.Context, id, node string, publish bo
 		if owner != node && (publish && !reserved || !publish && va.DeletionTimestamp == nil) {
 			continue
 		}
-		// PV sources are immutable. Skip unrelated handles using the synced
-		// migrator cache; confirm matches and cache misses against the API.
+		// A reused PV name can still map to its old handle in the informer.
+		// Publish can retry a miss, but unpublish treats absence as success.
 		pvName := *va.Spec.Source.PersistentVolumeName
-		if c.pvs != nil {
+		if publish && c.pvs != nil {
 			if pv, err := c.pvs.Get(pvName); err == nil && pv.Spec.CSI != nil && pv.Spec.CSI.VolumeHandle != id {
 				continue
 			}

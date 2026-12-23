@@ -154,7 +154,7 @@ func TestControllerCrash(t *testing.T) {
 			}
 			var current *storagev1.VolumeAttachment
 			dc.PrependReactor("get", "volumeattachments", func(action ktesting.Action) (bool, runtime.Object, error) {
-				if err := exec.CommandContext(ctx, "flock", "-n", filepath.Join(dir, "lock.vol-ab"), "true").Run(); err == nil {
+				if err := exec.CommandContext(ctx, "flock", "-sn", filepath.Join(dir, "lock.vol-ab"), "true").Run(); err == nil {
 					t.Fatal("attachment read outside lock")
 				}
 				// A concurrent stage/recovery uses the same lock across pools

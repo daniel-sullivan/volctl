@@ -105,7 +105,8 @@ look up only the requested volume on each backend. ZFS placement still reads
 the owner, state and claim name of each dataset to find existing claims.
 
 Install the host scripts on all targets before updating agents, controller and
-node images. The updated clients pass filters to `list`. Volume locks are
+node images. Roll back in reverse order, restoring the host scripts last.
+The updated clients pass filters to `list`. Volume locks are
 shared across pools and projects on the same physical host. Keep their files
 in place while the host is running. Reap and reconcile take the maintenance
 lock exclusively; normal volume operations share it.

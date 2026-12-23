@@ -11,13 +11,14 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 )
 
 func drainAttachment(name string) *storagev1.VolumeAttachment {
 	pv := "pv"
 	return &storagev1.VolumeAttachment{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: map[string]string{"csi.alpha.kubernetes.io/node-id": "nqn." + name}},
+		ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name + "-uid"), Annotations: map[string]string{"csi.alpha.kubernetes.io/node-id": "nqn." + name}},
 		Spec:       storagev1.VolumeAttachmentSpec{Attacher: driverName, NodeName: "guest-" + name, Source: storagev1.VolumeAttachmentSource{PersistentVolumeName: &pv}},
 	}
 }

@@ -206,8 +206,17 @@ func (a *agent) execute(ctx context.Context, o *unstructured.Unstructured) {
 		log.Printf("%s: %v", o.GetName(), err)
 		return
 	}
+	guarded := args[0] == "attach" || args[0] == "detach"
+	if guarded {
+		args[0] = "csi-" + args[0]
+	}
 	cmd := exec.CommandContext(ctx, a.volctl[0], append(append([]string{}, a.volctl[1:]...), args...)...)
 	cmd.Env = append(os.Environ(), "VOLCTL_SELECT="+pool, "VOLCTL_OWNER="+a.owner, "VOLCTL_ENVIRONMENT="+a.environment)
+	if guarded {
+		out, err := a.runAttachment(ctx, cmd, o, args)
+		a.finish(ctx, o, out, err, 0)
+		return
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	switch mode {

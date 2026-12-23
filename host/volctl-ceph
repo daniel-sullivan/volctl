@@ -284,6 +284,7 @@ ceph_dispatch() {
 	esac
 	# Also lock list: creation and its first metadata stamp are separate operations.
 	exec 9>"$LOCK"; flock -w 30 9 || die "another volctl is running"
+	check_attachment
 	case "$command" in
 		create|list|attach|detach|delete|reconcile|reap) "ceph_$command" "$@";;
 		check-environment) require_environment "$1"; volume_crypto_check;;

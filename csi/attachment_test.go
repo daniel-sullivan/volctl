@@ -245,7 +245,7 @@ func TestReconcileAttachmentRechecksUnderHostLock(t *testing.T) {
 			})
 			a := &agent{host: "host-a", dc: dc}
 			cmd := exec.CommandContext(t.Context(), script, filepath.Join(dir, "lock"), trace)
-			if err := a.runReconcileAttachment(t.Context(), cmd, "uid-1"); err != nil {
+			if err := a.runReconcileAttachment(t.Context(), cmd, "uid-1", "vol-ab"); err != nil {
 				t.Fatal(err)
 			}
 			got, err := os.ReadFile(trace)

@@ -482,7 +482,7 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	return &csi.ControllerPublishVolumeResponse{PublishContext: map[string]string{
-		"nqn": nqn, "traddr": l.b.target, "pool": l.b.name, "serving-host": l.b.node}}, nil
+		attachmentUID: string(va.UID), "nqn": nqn, "traddr": l.b.target, "pool": l.b.name, "serving-host": l.b.node}}, nil
 }
 
 func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.ControllerUnpublishVolumeRequest) (*csi.ControllerUnpublishVolumeResponse, error) {

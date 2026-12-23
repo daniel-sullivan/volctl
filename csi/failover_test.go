@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-
 	"os"
 	"path/filepath"
 	"strings"
@@ -53,6 +52,10 @@ func TestCephTakeover(t *testing.T) {
 	scheme := runtime.NewScheme()
 	if err := storagev1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
+	}
+	mustCore := corev1.AddToScheme(scheme)
+	if mustCore != nil {
+		t.Fatal(mustCore)
 	}
 	dc := dynamicfake.NewSimpleDynamicClient(scheme)
 	vas := dc.Resource(storagev1.SchemeGroupVersion.WithResource("volumeattachments"))
@@ -179,6 +182,34 @@ func TestCephTakeover(t *testing.T) {
 	if err := attach(a, old, "vol-ab"); err == nil || read(root+"/a/vol-ab.export") != "nqn.back" || read(root+"/vol-ab.lock") == first {
 		t.Fatalf("late operation: %v", err)
 	}
+	// Legacy CSI mounts can outlive both a guest and its PV. The agent
+	// must retire the export as well as both mounts, without removing RBD data.
+	drop("back")
+	remove(root + "/a/records/owner/pool/vol-ab")
+	a.sysRBD = root + "/rbd"
+	must(os.MkdirAll(a.sysRBD+"/1", 0700))
+	for k, v := range map[string]string{"pool": "pool", "pool_ns": "", "name": "vol-ab", "client_id": "client1", "current_snap": "-"} {
+		write(a.sysRBD+"/1/"+k, v)
+	}
+	write(root+"/incus", "#!/bin/sh\necho '[]'\n")
+	t.Setenv("PATH", root+":"+os.Getenv("PATH"))
+	var retired []string
+	a.incus = &incusService{agent: a, project: "owner", guests: map[string]bool{"gone": true}, root: root + "/a/mounts", expose: root + "/a/views", backends: []incusBackend{{pool: "pool", host: "a", ceph: true}}, testOps: &attachmentOps{
+		mounted: func(string) (bool, error) { return true, nil }, connected: func(string) bool { return true },
+		unmount:    func(p string) error { retired = append(retired, p); return nil },
+		disconnect: func(q string) error { read(root + "/a/vol-ab.export"); retired = append(retired, q); return nil },
+	}}
+	must(a.reconcileCephAttachments(ctx))
+	if len(retired) != 3 || retired[2] != nqnPrefix+"vol-ab" {
+		t.Fatal(retired)
+	}
+	for _, suffix := range []string{"export", "open", "map"} {
+		absent(root + "/a/vol-ab." + suffix)
+	}
+	if read(root+"/a/vol-cd.export") != "nqn.peer" {
+		t.Fatal("legacy cleanup hit live volume")
+	}
+
 }
 
 func TestDetachAcknowledgment(t *testing.T) {

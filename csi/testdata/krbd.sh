@@ -2,7 +2,7 @@
 # share image locks, watches and fenced clients in their parent directory.
 stat() { echo 0:600; }
 ceph_log() { :; }
-ceph_need_vol() { ceph_valid_vol "$1" || die 'bad volume'; }
+ceph_need_vol() { CEPH_META='{"name":"pvc-test"}'; ceph_valid_vol "$1" || die 'bad volume'; }
 volume_crypto_check() { :; }
 _volume_crypto_mapper() { echo "test-$1"; }
 volume_crypto_open() { touch "$CONF_DIR/$1.open"; echo "$CONF_DIR/$1.open"; }

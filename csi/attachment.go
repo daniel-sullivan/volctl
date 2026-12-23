@@ -6,7 +6,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -22,10 +25,39 @@ func (a *agent) runAttachment(ctx context.Context, cmd *exec.Cmd, o *unstructure
 	if name == "" || uid == "" || len(args) != 3 {
 		return "", fmt.Errorf("missing attachment generation or node identity")
 	}
-	return runLocked(cmd, uid, func() (string, error) { return a.attachmentDecision(ctx, name, uid, args[0], args[2]) })
+	localDetach := a.incus != nil && args[0] == "csi-detach" && args[2] == a.incus.node.hostnqn
+	if localDetach {
+		a.incus.mu.Lock()
+		defer a.incus.mu.Unlock()
+	}
+	return runLocked(cmd, uid, func() (string, error) {
+		decision, err := a.attachmentDecision(ctx, name, uid, args[0], args[2])
+		if err != nil || decision != "run" || !localDetach {
+			return decision, err
+		}
+		pool, _, _ := unstructured.NestedString(o.Object, "spec", "pool")
+		if filepath.Base(pool) != pool || !incusVolumeID.MatchString(args[1]) {
+			return decision, nil
+		}
+		data, err := os.ReadFile(filepath.Join(a.attachmentDir, a.owner, pool, args[1]))
+		if os.IsNotExist(err) {
+			return decision, nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(string(data)) != uid+" "+args[2] {
+			return "", fmt.Errorf("attachment generation changed for %s", args[1])
+		}
+		return decision, a.incus.retireLocal(ctx, args[1])
+	})
 }
 
-func (a *agent) runReconcileAttachment(ctx context.Context, cmd *exec.Cmd, uid string) error {
+func (a *agent) runReconcileAttachment(ctx context.Context, cmd *exec.Cmd, uid, id string) error {
+	if a.incus != nil {
+		a.incus.mu.Lock()
+		defer a.incus.mu.Unlock()
+	}
 	_, err := runLocked(cmd, uid, func() (string, error) {
 		active, err := a.listAttachments(ctx)
 		if err != nil {
@@ -33,6 +65,11 @@ func (a *agent) runReconcileAttachment(ctx context.Context, cmd *exec.Cmd, uid s
 		}
 		if active[uid] {
 			return "skip", nil
+		}
+		if a.incus != nil {
+			if err := a.incus.retireLocal(ctx, id); err != nil {
+				return "", err
+			}
 		}
 		return "run", nil
 	})

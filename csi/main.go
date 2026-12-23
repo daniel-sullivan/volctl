@@ -9,6 +9,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"os"
@@ -48,6 +49,20 @@ func main() {
 	incusGuests := flag.String("incus-guests", "", "comma-separated allowed guest names (incus-host)")
 	incusMountRoot := flag.String("incus-mount-root", "/var/lib/volctl/mounts", "host mount directory (incus-host)")
 	flag.Parse()
+	if *mode == "audit-mappings" {
+		a := agent{attachmentDir: *attachmentDir}
+		rows, err := a.auditMappings()
+		if err != nil {
+			log.Fatal(err)
+		}
+		for _, row := range rows {
+			fmt.Println(row)
+		}
+		if len(rows) > 0 {
+			os.Exit(1)
+		}
+		return
+	}
 
 	if *mode == "agent" || *mode == "incus-host" {
 		if !environmentOK.MatchString(*owner) || (*ownerEnvironment != "" && !environmentOK.MatchString(*ownerEnvironment)) {
@@ -94,6 +109,8 @@ func main() {
 				log.Fatal("--environment must match --incus-environment")
 			}
 			s := &incusService{environment: *incusEnvironment, project: *incusProject, root: *incusMountRoot, guestRoot: *incusRoot, expose: *incusListen, guests: guests, backends: back, ops: &opClient{dc: kc.dyn}, node: n}
+			a.incus = s
+			s.agent = a
 			if err := os.MkdirAll(*incusListen, 0700); err != nil {
 				log.Fatal(err)
 			}

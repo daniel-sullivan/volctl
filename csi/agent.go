@@ -42,6 +42,9 @@ var agentAllowed = map[string]bool{
 
 type agent struct {
 	host          string
+	incus         *incusService
+	lockPath      string
+	sysRBD        string
 	owner         string
 	environment   string   // nonempty for an environment-scoped physical host agent
 	volctl        []string // command prefix, e.g. nsenter -t 1 -m -- /usr/sbin/volctl
@@ -100,6 +103,13 @@ func runAgent(ctx context.Context, a *agent) error {
 // reconcileCephAttachments removes exports whose generation is gone.
 // Each host command takes its flock and verifies the attachment once more.
 func (a *agent) reconcileCephAttachments(ctx context.Context) error {
+	var legacyErr error
+	if a.incus != nil {
+		legacyErr = a.reconcileLegacy(ctx)
+	}
+	return errors.Join(legacyErr, a.reconcileRecords(ctx))
+}
+func (a *agent) reconcileRecords(ctx context.Context) error {
 	dir := a.attachmentDir
 	if dir == "" {
 		dir = "/run/volctl/attachments"
@@ -148,7 +158,7 @@ func (a *agent) reconcileCephAttachments(ctx context.Context) error {
 				continue
 			}
 			cmd := a.hostCommand(ctx, pool.Name(), "csi-reconcile-attachment", id, f[0], f[1])
-			if err := a.runReconcileAttachment(ctx, cmd, f[0]); err != nil {
+			if err := a.runReconcileAttachment(ctx, cmd, f[0], id); err != nil {
 				failures = append(failures, fmt.Errorf("%s: %w", id, err))
 			}
 		}

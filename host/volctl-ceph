@@ -332,9 +332,20 @@ ceph_dispatch() {
 	esac
 	# Also lock list: creation and its first metadata stamp are separate operations.
 	exec 9>"$LOCK"; flock -w 30 9 || die "another volctl is running"
+	# Confirm the record before the agent is allowed to unmount under flock.
+	if [ "$command" = reconcile-attachment ]; then
+		ceph_valid_vol "$1" || die "invalid volume"
+		[ "$(cat "$(ceph_generation_file "$1")" 2>/dev/null)" = "$2 $3" ] || die "generation changed"
+	fi
 	check_attachment
 	case "$command" in
 		create|list|attach|detach|delete|reconcile|reap) "ceph_$command" "$@";;
+		retire-legacy)
+			[ -n "$guarded" ] && [ ! -e "$(ceph_generation_file "$1")" ] || die "recorded attachment"
+			local v=$1
+			ceph_need_vol "$v"
+			case "$(printf '%s' "$CEPH_META" | jq -r '.name')" in pvc-*) ;; *) return 0;; esac
+			ceph_retire_generation "$v" || die "legacy volume $1 still busy";;
 		reconcile-attachment) ceph_reconcile_attachment "$@";;
 		check-environment) require_environment "$1"; volume_crypto_check;;
 		show) ceph_need_vol "$1"; printf '%s\n' "$CEPH_META" | jq .;;

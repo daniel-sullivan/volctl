@@ -226,11 +226,11 @@ func TestReconcileAttachmentRechecksUnderHostLock(t *testing.T) {
 				t.Fatal(err)
 			}
 			dc := dynamicfake.NewSimpleDynamicClient(scheme)
-			dc.PrependReactor("list", "volumeattachments", func(action ktesting.Action) (bool, runtime.Object, error) {
+			dc.PrependReactor("get", "volumeattachments", func(action ktesting.Action) (bool, runtime.Object, error) {
 				if err := exec.Command("flock", "-n", filepath.Join(dir, "lock"), "true").Run(); err == nil {
 					t.Fatal("API check happened without the host lock")
 				}
-				list := &unstructured.UnstructuredList{}
+
 				if tc.present {
 					va := drainAttachment("old")
 					va.UID = "uid-1"
@@ -239,13 +239,13 @@ func TestReconcileAttachmentRechecksUnderHostLock(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					list.Items = append(list.Items, unstructured.Unstructured{Object: obj})
+					return true, &unstructured.Unstructured{Object: obj}, nil
 				}
-				return true, list, nil
+				return false, nil, nil
 			})
 			a := &agent{host: "host-a", dc: dc}
 			cmd := exec.CommandContext(t.Context(), script, filepath.Join(dir, "lock"), trace)
-			if err := a.runReconcileAttachment(t.Context(), cmd, "uid-1", "vol-ab"); err != nil {
+			if err := a.runReconcileAttachment(t.Context(), cmd, "uid-1", "vol-ab", "old"); err != nil {
 				t.Fatal(err)
 			}
 			got, err := os.ReadFile(trace)

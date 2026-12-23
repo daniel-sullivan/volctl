@@ -230,7 +230,10 @@ acknowledges it before waiting on the host lock. With the controller's
 `--ceph-failover` flag enabled, after six seconds without completion on a
 shared Ceph pool the controller re-reads the operation. It can cancel a
 pending or still-running operation only with matching UID and resource
-version. API errors, conflicts and failed replies require retry. A stalled
+version. API errors, conflicts and failed replies require retry. If a host
+can answer but immediately reports a Ceph failure, Kubernetes retries until
+Ceph is reachable or the host stops answering. A guest still using its disk
+keeps it. A stalled
 host cannot prevent another from returning the complete Ceph inventory.
 A replacement krbd map waits while the old lock holder has a watch; after its
 watch expires krbd blocklists that client before breaking the lock. StatefulSets
@@ -242,14 +245,18 @@ fence another. Failover defaults to off. Give the host agents list access to
 PersistentVolumes and get/list access to VolumeAttachments. Mount the host's
 /run/volctl/attachments at --attachment-dir outside any service's removable
 RuntimeDirectory. Upgrade scripts, agents, controller and node plugin, then
-cycle legacy mappings to obtain fresh attachment UIDs. Run
-`volctl-csi --mode=audit-mappings` as root on **every physical host**. It
-lists unrecorded and shared mappings and exits nonzero until clear. Enable
-`--ceph-failover` on controllers only after every audit succeeds.
+cycle legacy mappings to obtain fresh attachment UIDs. On every physical host
+run the following for each project, with its agent's KUBECONFIG:
+
+    volctl-csi --mode=audit-mappings --owner="$OWNER" --audit-pool="$POOL"
+
+The audit lists unrecorded mappings, shared clients and stale attachment UIDs.
+It exits nonzero until clear. Enable `--ceph-failover` on controllers only
+after every audit succeeds. Existing publish contexts without UIDs continue
+to work on their original, unrecorded exports.
 
 Incus staging checks the local UID under the same lock as export retirement.
-Every 15 seconds agents retry obsolete attachments. A running guest's disk
-is preserved and named in the error. If the guest disappears, the agent
+Every 15 seconds agents retry obsolete attachments. Any configured guest disk, even on a stopped guest, is preserved. If the guest disappears, the agent
 removes the guest view, backing mount and NVMe controller before retiring
 the export, LUKS and RBD mappings. For pre-upgrade mounts without UID records,
 it preserves volumes that still have a PersistentVolume. Cleanup never deletes

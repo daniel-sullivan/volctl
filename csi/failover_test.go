@@ -191,23 +191,28 @@ func TestCephTakeover(t *testing.T) {
 	for k, v := range map[string]string{"pool": "pool", "pool_ns": "", "name": "vol-ab", "client_id": "client1", "current_snap": "-"} {
 		write(a.sysRBD+"/1/"+k, v)
 	}
-	write(root+"/incus", "#!/bin/sh\necho '[]'\n")
-	t.Setenv("PATH", root+":"+os.Getenv("PATH"))
 	var retired []string
 	a.incus = &incusService{agent: a, project: "owner", guests: map[string]bool{"gone": true}, root: root + "/a/mounts", expose: root + "/a/views", backends: []incusBackend{{pool: "pool", host: "a", ceph: true}}, testOps: &attachmentOps{
 		mounted: func(string) (bool, error) { return true, nil }, connected: func(string) bool { return true },
-		unmount:    func(p string) error { retired = append(retired, p); return nil },
-		disconnect: func(q string) error { read(root + "/a/vol-ab.export"); retired = append(retired, q); return nil },
+		unmount:   func(p string) error { retired = append(retired, p); return nil },
+		exclusive: fakeExclusive, disconnect: func(q string) error { read(root + "/a/vol-ab.export"); retired = append(retired, q); return nil },
 	}}
+	serveInstance(t, a.incus, "gone")
+	pv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pv"}}
+	pv.Spec.CSI = &corev1.CSIPersistentVolumeSource{Driver: driverName, VolumeHandle: "vol-cd"}
+	data, err := runtime.DefaultUnstructuredConverter.ToUnstructured(pv)
+	must(err)
+	_, err = dc.Resource(corev1.SchemeGroupVersion.WithResource("persistentvolumes")).Create(ctx, &unstructured.Unstructured{Object: data}, metav1.CreateOptions{})
+	must(err)
 	must(a.reconcileCephAttachments(ctx))
+	if read(root+"/a/vol-cd.export") != "nqn.peer" {
+		t.Fatal("legacy cleanup hit live volume")
+	}
 	if len(retired) != 3 || retired[2] != nqnPrefix+"vol-ab" {
 		t.Fatal(retired)
 	}
 	for _, suffix := range []string{"export", "open", "map"} {
 		absent(root + "/a/vol-ab." + suffix)
-	}
-	if read(root+"/a/vol-cd.export") != "nqn.peer" {
-		t.Fatal("legacy cleanup hit live volume")
 	}
 
 }

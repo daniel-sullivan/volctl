@@ -728,7 +728,7 @@ esac
 check_attachment() {
 	[ -n "$guarded" ] || return 0
 	echo locked
-	read -r decision ATTACHMENT_UID || die "attachment check interrupted"
+	read -r decision ATTACHMENT_UID ATTACHMENT_NAME || die "attachment check interrupted"
 	case "$decision" in
 		run) return 0 ;;
 		skip) exit 0 ;;

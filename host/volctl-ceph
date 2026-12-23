@@ -197,11 +197,11 @@ ceph_retire_generation() {
 }
 ceph_generation_file() { printf '%s/%s/%s/%s\n' "${VOLCTL_ATTACHMENT_DIR:-/run/volctl/attachments}" "$OWNER" "$POOL" "$1"; }
 ceph_reconcile_attachment() {
-	local v=$1 expected_uid=$2 expected_host=$3 record uid h
+	local v=$1 expected_uid=$2 expected_host=$3 record uid h name
 	[ -n "$guarded" ] && ceph_valid_vol "$v" || die "invalid reconciliation request"
 	record=$(ceph_generation_file "$v")
 	[ -f "$record" ] || return 0
-	read -r uid h <"$record" || die "invalid attachment record"
+	read -r uid h name <"$record" || die "invalid attachment record"
 	[ "$uid" = "$expected_uid" ] && [ "$h" = "$expected_host" ] || die "attachment record changed"
 	ceph_retire_generation "$v" || die "old attachment $v remains in use; cannot clean up"
 	rm -f "$record" || die "cannot clear attachment generation"
@@ -220,7 +220,7 @@ ceph_attach() {
 		if [ "$old" != "$ATTACHMENT_UID" ]; then
 			ceph_retire_generation "$v" || die "old attachment $v remains in use; cannot replace"
 			mkdir -p "${record%/*}" || die "cannot create attachment state directory"
-			printf '%s %s\n' "$ATTACHMENT_UID" "$h" >"${record%/*}/.$v.tmp" &&
+			printf '%s %s %s\n' "$ATTACHMENT_UID" "$h" "$ATTACHMENT_NAME" >"${record%/*}/.$v.tmp" &&
 				mv -f "${record%/*}/.$v.tmp" "$record" || die "cannot record attachment generation"
 		fi
 	fi
@@ -335,7 +335,7 @@ ceph_dispatch() {
 	# Confirm the record before the agent is allowed to unmount under flock.
 	if [ "$command" = reconcile-attachment ]; then
 		ceph_valid_vol "$1" || die "invalid volume"
-		[ "$(cat "$(ceph_generation_file "$1")" 2>/dev/null)" = "$2 $3" ] || die "generation changed"
+		[ "$(cat "$(ceph_generation_file "$1")" 2>/dev/null)" = "$2 $3 $4" ] || die "generation changed"
 	fi
 	check_attachment
 	case "$command" in

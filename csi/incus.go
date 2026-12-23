@@ -31,6 +31,7 @@ type incusBackend struct {
 	ceph               bool
 }
 type incusService struct {
+	socket                                        string
 	environment, project, root, guestRoot, expose string
 	guests                                        map[string]bool
 	backends                                      []incusBackend
@@ -294,6 +295,7 @@ type attachmentOps struct {
 	unmount      func(string) error
 	connected    func(string) bool
 	connect      func(string, string) (string, error)
+	exclusive    func(string) (*os.File, error)
 	disconnect   func(string) error
 	cap          func(string, string) error
 	mountBacking func(string, string, string) error
@@ -316,7 +318,7 @@ func (s *incusService) attachmentOps() attachmentOps {
 		},
 		prepare:   func(p string) error { return os.MkdirAll(p, 0750) },
 		unmount:   func(p string) error { return mount.CleanupMountPoint(p, s.node.m, true) },
-		connected: func(q string) bool { return subsystemDir(q) != "" }, connect: s.node.connect, disconnect: s.node.disconnect, cap: capIO,
+		connected: func(q string) bool { return subsystemDir(q) != "" }, connect: s.node.connect, exclusive: exclusiveNVMe, disconnect: s.node.disconnect, cap: capIO,
 		mountBacking: func(dev, path, fs string) error {
 			return s.node.m.FormatAndMount(dev, path, fs, []string{"nosuid", "nodev"})
 		},

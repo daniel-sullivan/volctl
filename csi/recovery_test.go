@@ -3,15 +3,21 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	ktesting "k8s.io/client-go/testing"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -27,7 +33,7 @@ func TestStageGeneration(t *testing.T) {
 	calls := 0
 	s.testOps = &attachmentOps{
 		pool: func(context.Context, incusRequest) (incusBackend, error) {
-			return b, os.WriteFile(record, []byte("replacement nqn.host\n"), 0600)
+			return b, os.WriteFile(record, []byte("replacement nqn.host va\n"), 0600)
 		},
 		source: func(context.Context, incusRequest) (string, error) { return "", nil }, mounted: func(string) (bool, error) { return false, nil },
 		prepare: func(string) error { return nil }, maps: func(context.Context, string) (idMap, idMap, error) { return idMap{}, idMap{}, nil },
@@ -62,20 +68,23 @@ func TestReconcileVanishedGuest(t *testing.T) {
 	if err := os.MkdirAll(s.root+"/vol-ab", 0700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-	script := filepath.Join(dir, "incus")
+	state := serveInstance(t, s, "guest")
 	var calls []string
-	s.testOps = &attachmentOps{mounted: func(string) (bool, error) { return true, nil }, connected: func(string) bool { return true }, unmount: func(p string) error { calls = append(calls, p); return nil }, disconnect: func(q string) error { calls = append(calls, q); return nil }}
+	s.testOps = &attachmentOps{exclusive: fakeExclusive, mounted: func(string) (bool, error) { return true, nil }, connected: func(string) bool { return true }, unmount: func(p string) error { calls = append(calls, p); return nil }, disconnect: func(q string) error { calls = append(calls, q); return nil }}
 	view := s.view(incusRequest{Guest: "guest", Volume: "vol-ab"})
-	if err := os.WriteFile(script, []byte("#!/bin/sh\necho '[{\"name\":\"guest\",\"status\":\"Running\",\"devices\":{\"volctl-vol-ab\":{\"source\":\""+view+"\",\"type\":\"disk\",\"path\":\"/guest/vol-ab\",\"shift\":\"false\"}}}]'\n"), 0700); err != nil {
-		t.Fatal(err)
+	for _, status := range []string{"Stopped", "Running", "Error", "incomplete", "list"} {
+		state.Store(status)
+		if err := a.reconcileCephAttachments(t.Context()); err == nil || len(calls) != 0 {
+			t.Fatalf("%s: %v %v", status, err, calls)
+		}
 	}
-	if err := a.reconcileCephAttachments(t.Context()); err == nil || !strings.Contains(err.Error(), "guest") || len(calls) != 0 {
-		t.Fatalf("active guest: %v %v", err, calls)
+	state.Store("gone")
+	s.testOps.exclusive = func(string) (*os.File, error) { return nil, errors.New("guest namespace mounted") }
+	if err := a.reconcileCephAttachments(t.Context()); err == nil || len(calls) != 2 {
+		t.Fatalf("mount retained in guest: %v %v", err, calls)
 	}
-	if err := os.WriteFile(script, []byte("#!/bin/sh\necho '[]'\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
+	calls = nil
+	s.testOps.exclusive = fakeExclusive
 	if err := a.reconcileCephAttachments(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +94,9 @@ func TestReconcileVanishedGuest(t *testing.T) {
 }
 func TestAuditMappings(t *testing.T) {
 	dir := t.TempDir()
-	a := agent{sysRBD: dir + "/devices", attachmentDir: dir + "/state", owner: "owner"}
+	scheme := runtime.NewScheme()
+	_ = storagev1.AddToScheme(scheme)
+	a := agent{dc: dynamicfake.NewSimpleDynamicClient(scheme, drainAttachment("one"), drainAttachment("two")), sysRBD: dir + "/devices", attachmentDir: dir + "/state", owner: "owner"}
 	put := func(path, value string) {
 		t.Helper()
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -101,16 +112,74 @@ func TestAuditMappings(t *testing.T) {
 			put(filepath.Join(base, k), v)
 		}
 		if n == 1 {
-			put(a.attachmentDir+"/owner/pool/"+id, "uid-1 nqn.host")
+			put(a.attachmentDir+"/owner/pool/"+id, "one-uid nqn.host one")
 		}
 	}
-	out, err := a.auditMappings()
+	out, err := a.auditMappings("pool")
 	if err != nil || len(out) != 2 || !strings.Contains(out[0], "unrecorded") || !strings.Contains(out[1], "shared") {
 		t.Fatalf("legacy: %v %v", out, err)
 	}
 	put(a.sysRBD+"/vol-ab/client_id", "client2")
-	put(a.attachmentDir+"/owner/pool/vol-ab", "uid-2 nqn.host")
-	if out, err = a.auditMappings(); err != nil || len(out) != 0 {
+	put(a.attachmentDir+"/owner/pool/vol-ab", "two-uid nqn.host two")
+	if out, err = a.auditMappings("pool"); err != nil || len(out) != 0 {
 		t.Fatalf("cycled: %v %v", out, err)
+	}
+	put(a.attachmentDir+"/owner/pool/vol-ab", "retired nqn.host two")
+	if out, err = a.auditMappings("pool"); err != nil || len(out) != 1 || !strings.Contains(out[0], "obsolete UID") {
+		t.Fatalf("stale: %v %v", out, err)
+	}
+}
+
+func fakeExclusive(string) (*os.File, error) { return os.Open(os.DevNull) }
+
+func serveInstance(t *testing.T, s *incusService, name string) *atomic.Value {
+	t.Helper()
+	state := new(atomic.Value)
+	state.Store("gone")
+	s.socket = t.TempDir() + "/incus.sock"
+	ln, err := net.Listen("unix", s.socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/1.0/instances/"+name || r.URL.Query().Get("project") != s.project {
+			t.Error(r.URL)
+			w.WriteHeader(500)
+			return
+		}
+		status := state.Load().(string)
+		switch status {
+		case "gone":
+			w.WriteHeader(404)
+			fmt.Fprint(w, `{"type":"error","error_code":404}`)
+		case "list":
+			fmt.Fprint(w, "[]")
+		case "incomplete":
+			fmt.Fprint(w, "{}")
+		default:
+			fmt.Fprintf(w, `{"type":"sync","metadata":{"name":%q,"status":%q,"expanded_devices":{"volctl-vol-ab":{"type":"disk"}}}}`, name, status)
+		}
+	})}
+	go srv.Serve(ln)
+	t.Cleanup(func() { srv.Close() })
+	return state
+}
+
+func TestIncompleteLegacyInventory(t *testing.T) {
+	for _, resource := range []string{"persistentvolumes", "volumeattachments", "missing-pv"} {
+		t.Run(resource, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			_ = corev1.AddToScheme(scheme)
+			_ = storagev1.AddToScheme(scheme)
+			dc := dynamicfake.NewSimpleDynamicClient(scheme, drainAttachment("orphan"))
+			dc.PrependReactor("list", resource, func(ktesting.Action) (bool, runtime.Object, error) {
+				list := &unstructured.UnstructuredList{}
+				list.SetContinue("more")
+				return true, list, nil
+			})
+			if _, err := (&agent{dc: dc}).persistentVolumes(t.Context()); err == nil {
+				t.Fatal("incomplete inventory accepted")
+			}
+		})
 	}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -47,27 +48,33 @@ func (a *agent) mappings() ([]mapping, error) {
 	return out, nil
 }
 
-func (a *agent) auditMappings() ([]string, error) {
+func (a *agent) auditMappings(pool string) ([]string, error) {
 	maps, err := a.mappings()
 	if err != nil {
 		return nil, err
 	}
 	var issues []string
 	for _, m := range maps {
-		files, err := filepath.Glob(filepath.Join(a.attachmentDir, "*", m.pool, m.id))
-		if err != nil {
-			return nil, err
+		if m.pool != pool {
+			continue
 		}
 		var reasons []string
-		if len(files) != 1 {
+		data, err := os.ReadFile(filepath.Join(a.attachmentDir, a.owner, pool, m.id))
+		fields := strings.Fields(string(data))
+		switch {
+		case os.IsNotExist(err):
 			reasons = append(reasons, "unrecorded")
-		} else {
-			data, err := os.ReadFile(files[0])
+		case err != nil:
+			return nil, err
+		case len(fields) != 3:
+			reasons = append(reasons, "invalid record")
+		default:
+			live, err := a.present(context.Background(), fields[2], fields[0])
 			if err != nil {
 				return nil, err
 			}
-			if len(strings.Fields(string(data))) != 2 {
-				reasons = append(reasons, "invalid record")
+			if !live {
+				reasons = append(reasons, "obsolete UID")
 			}
 		}
 		if m.shared {

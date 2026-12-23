@@ -30,7 +30,7 @@ func (a *agent) runAttachment(ctx context.Context, cmd *exec.Cmd, o *unstructure
 		a.incus.mu.Lock()
 		defer a.incus.mu.Unlock()
 	}
-	return runLocked(cmd, uid, func() (string, error) {
+	return runLocked(cmd, uid+" "+name, func() (string, error) {
 		decision, err := a.attachmentDecision(ctx, name, uid, args[0], args[2])
 		if err != nil || decision != "run" || !localDetach {
 			return decision, err
@@ -46,32 +46,61 @@ func (a *agent) runAttachment(ctx context.Context, cmd *exec.Cmd, o *unstructure
 		if err != nil {
 			return "", err
 		}
-		if strings.TrimSpace(string(data)) != uid+" "+args[2] {
+		if strings.TrimSpace(string(data)) != uid+" "+args[2]+" "+name {
 			return "", fmt.Errorf("attachment generation changed for %s", args[1])
 		}
-		return decision, a.incus.retireLocal(ctx, args[1])
+		return decision, a.incus.retireLocal(ctx, args[1], func() error {
+			d, err := a.attachmentDecision(ctx, name, uid, args[0], args[2])
+			if err != nil {
+				return err
+			}
+			if d != "run" {
+				return fmt.Errorf("attachment changed")
+			}
+			return nil
+		})
 	})
 }
 
-func (a *agent) runReconcileAttachment(ctx context.Context, cmd *exec.Cmd, uid, id string) error {
+func (a *agent) present(ctx context.Context, name, uid string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	va, err := a.dc.Resource(storagev1.SchemeGroupVersion.WithResource("volumeattachments")).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if va.GetName() != name || va.GetUID() == "" {
+		return false, fmt.Errorf("incomplete attachment %s", name)
+	}
+	return string(va.GetUID()) == uid, nil
+}
+
+func (a *agent) runReconcileAttachment(ctx context.Context, cmd *exec.Cmd, uid, id, name string) error {
 	if a.incus != nil {
 		a.incus.mu.Lock()
 		defer a.incus.mu.Unlock()
 	}
 	_, err := runLocked(cmd, uid, func() (string, error) {
-		active, err := a.listAttachments(ctx)
-		if err != nil {
-			return "", err
-		}
-		if active[uid] {
-			return "skip", nil
+		active, err := a.present(ctx, name, uid)
+		if err != nil || active {
+			return "skip", err
 		}
 		if a.incus != nil {
-			if err := a.incus.retireLocal(ctx, id); err != nil {
-				return "", err
-			}
+			err = a.incus.retireLocal(ctx, id, func() error {
+				active, err := a.present(ctx, name, uid)
+				if err != nil {
+					return err
+				}
+				if active {
+					return fmt.Errorf("attachment %s still present", name)
+				}
+				return nil
+			})
 		}
-		return "run", nil
+		return "run", err
 	})
 	return err
 }

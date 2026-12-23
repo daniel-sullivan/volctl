@@ -224,6 +224,7 @@ ceph_deactivate() { printf 'deactivate\n' >>"$root/generation-trace"; [ "$deacti
 ceph_publish() { printf 'publish\n' >>"$root/generation-trace"; }
 ceph_log() { :; }
 deactivate_ok=yes
+ATTACHMENT_NAME=va-test
 ATTACHMENT_UID=old-uid
 ceph_attach "$v" "$host" >/dev/null
 ceph_attach "$v" "$host" >/dev/null

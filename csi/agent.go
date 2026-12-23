@@ -150,15 +150,15 @@ func (a *agent) reconcileRecords(ctx context.Context) error {
 				continue
 			}
 			f := strings.Fields(string(data))
-			if len(f) != 2 || !argOK.MatchString(f[0]) || !argOK.MatchString(f[1]) {
+			if len(f) != 3 || !argOK.MatchString(f[2]) || !argOK.MatchString(f[0]) || !argOK.MatchString(f[1]) {
 				failures = append(failures, fmt.Errorf("invalid attachment record %s", id))
 				continue
 			}
 			if active[f[0]] {
 				continue
 			}
-			cmd := a.hostCommand(ctx, pool.Name(), "csi-reconcile-attachment", id, f[0], f[1])
-			if err := a.runReconcileAttachment(ctx, cmd, f[0], id); err != nil {
+			cmd := a.hostCommand(ctx, pool.Name(), "csi-reconcile-attachment", id, f[0], f[1], f[2])
+			if err := a.runReconcileAttachment(ctx, cmd, f[0], id, f[2]); err != nil {
 				failures = append(failures, fmt.Errorf("%s: %w", id, err))
 			}
 		}
@@ -172,6 +172,9 @@ func (a *agent) listAttachments(ctx context.Context) (map[string]bool, error) {
 	list, err := a.dc.Resource(storagev1.SchemeGroupVersion.WithResource("volumeattachments")).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, err
+	}
+	if list.GetContinue() != "" {
+		return nil, fmt.Errorf("incomplete attachment inventory")
 	}
 	// UIDs are unique. Single-server pools don't set a serving host.
 	active := make(map[string]bool, len(list.Items))

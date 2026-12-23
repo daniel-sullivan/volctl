@@ -48,10 +48,14 @@ func main() {
 	incusProject := flag.String("incus-project", "", "Incus project for this environment (incus-host)")
 	incusGuests := flag.String("incus-guests", "", "comma-separated allowed guest names (incus-host)")
 	incusMountRoot := flag.String("incus-mount-root", "/var/lib/volctl/mounts", "host mount directory (incus-host)")
+	auditPool := flag.String("audit-pool", "", "Ceph pool to inspect with this owner’s Kubernetes client")
 	flag.Parse()
 	if *mode == "audit-mappings" {
-		a := agent{attachmentDir: *attachmentDir}
-		rows, err := a.auditMappings()
+		if !environmentOK.MatchString(*owner) || *auditPool == "" {
+			log.Fatal("--owner and --audit-pool are required")
+		}
+		a := agent{dc: kubeClients().dyn, owner: *owner, attachmentDir: *attachmentDir}
+		rows, err := a.auditMappings(*auditPool)
 		if err != nil {
 			log.Fatal(err)
 		}

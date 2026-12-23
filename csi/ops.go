@@ -149,8 +149,12 @@ func (c *opClient) remove(name string) {
 
 // run executes one volctl command for pool on host and returns its stdout.
 func (c *opClient) run(ctx context.Context, host, pool string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, opDefaultWait)
-	defer cancel()
+	// Give lists the caller's entire budget. Background scans still need a bound.
+	if _, bounded := ctx.Deadline(); !bounded || args[0] != "list" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, opDefaultWait)
+		defer cancel()
+	}
 	name, err := c.create(ctx, host, pool, args, nil)
 	if err != nil {
 		return "", err

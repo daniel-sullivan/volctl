@@ -9,7 +9,7 @@ ceph_rbd() {
 	# Ceph client errors can contain decoded keyring input. Never forward raw
 	# stderr to the CSI operation or journal. Preserve operation and status.
 	op=${1:-unknown}
-	case "$op" in list|create|rm|rename|image-meta|device|snap|status|lock) ;; *) op=unknown;; esac
+	case "$op" in list|create|rm|rename|info|image-meta|device|snap|status|lock) ;; *) op=unknown;; esac
 	if rbd --id "$OWNER" --conf "$CEPH_CONF/ceph.conf" --keyring "$CEPH_CONF/keyring" "$@" 2>/dev/null; then
 		return 0
 	else
@@ -115,6 +115,11 @@ ceph_unmap() {
 }
 
 ceph_log() { logger -t volctl "$POOL/$*"; }
+ceph_image_id() {
+	local info
+	info=$(ceph_rbd info --format json "$(ceph_image "$1")") || return 1
+	printf '%s\n' "$info" | jq -er '.id | select(type == "string" and length > 0)'
+}
 ceph_create() {
 	local size=$1 raw v dev REQUEST_ENV=
 	[ $# -ge 1 ] || die "usage: create SIZE [opts]"
@@ -131,16 +136,21 @@ ceph_create() {
 	esac || die "cannot generate volume id"
 	# A random staging image belongs solely to this attempt. Rename publishes
 	# only a completed image and fails if another attempt already won.
-	local tmp
+	local tmp staged published_id
 	tmp=$(ceph_newid) || die "cannot generate staging image id"
 	tmp=volctl-tmp-${tmp#vol-}
 	ceph_create_raw "$tmp" "$raw" || die "cannot create staging RBD image"
-	if ! { dev=$(ceph_map "$tmp") && volume_crypto_format "$v" "$dev" && ceph_unmap "$tmp" && ceph_stamp_new "$tmp" "$size" "$v"; }; then
+	if ! { dev=$(ceph_map "$tmp") && volume_crypto_format "$v" "$dev" &&
+		volume_crypto_verify "$v" "$dev" && ceph_unmap "$tmp" && ceph_stamp_new "$tmp" "$size" "$v"; }; then
 		ceph_unmap "$tmp" && ceph_rbd rm "$(ceph_image "$tmp")" || :
 		die "cannot provision encrypted image $v"
 	fi
 	if ! ceph_rbd rename "$(ceph_image "$tmp")" "$(ceph_image "$v")"; then
-		ceph_rbd rm "$(ceph_image "$tmp")" || :
+		# A failed reply can leave both names pointing to the same RBD ID.
+		# Remove only a confirmed loser; never unlink an ambiguous image.
+		if staged=$(ceph_image_id "$tmp") && published_id=$(ceph_image_id "$v") && [ "$staged" != "$published_id" ]; then
+			ceph_rbd rm "$(ceph_image "$tmp")" || :
+		fi
 		die "cannot publish encrypted image $v"
 	fi
 	ceph_log "$v create size=$size"

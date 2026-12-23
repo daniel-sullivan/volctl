@@ -197,7 +197,7 @@ func (m *migrator) reconcile(ctx context.Context, key string) error {
 		return m.switchOver(ctx, pvc, pv, id, a[annSnap])
 	}
 	m.c.mu.Lock()
-	l, _, err := m.c.locate(func(v vol) bool { return v.ID == id })
+	l, _, err := m.c.locate(ctx, func(v vol) bool { return v.ID == id })
 	m.c.mu.Unlock()
 	if err != nil {
 		return err
@@ -508,7 +508,7 @@ func (m *migrator) transfer(ctx context.Context, src, dst *volctl, id, from, to,
 
 // sweep deletes rollback copies older than their PVC's keep-source (default 7 days).
 func (m *migrator) sweep(ctx context.Context) {
-	_, migrated, _ := m.c.scan()
+	_, migrated, _ := m.c.scan(ctx)
 	for _, o := range migrated {
 		keep := defaultKeep
 		pvc := m.pvcFor(o.v.ID)

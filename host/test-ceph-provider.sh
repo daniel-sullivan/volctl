@@ -104,43 +104,112 @@ if trace=$(ceph_publish "$v" "$host"); then die "failed open accepted"; fi
 [ "$trace" = 'unpublish
 close' ] || die "pre-existing mapping was removed: $trace"
 
-# One image per claim, whichever host retries. The pool is a directory: an image
-# is a file holding its metadata, and rm fails while it is mapped.
-. "$(dirname "$0")/volctl-ceph" # drop the stubs above
-pool=$(mktemp -d)
-trap 'rm -rf -- "$pool"' EXIT
-ceph_rbd() {
-	case "$1 $2" in
-		'create --size') eval "img=\${$#}"; (set -C; printf '{}\n' >"$pool/${img##*/}") 2>/dev/null;;
-		'image-meta list') cat "$pool/${5##*/}";;
-		'image-meta set') stub_meta "$(printf '%s' "$5" | jq -c .)" >"$pool/${3##*/}";;
-		rename\ *) ln "$pool/${2##*/}" "$pool/${3##*/}" && rm "$pool/${2##*/}";;
-		rm\ *) [ ! -e "$pool/mapped" ] && rm "$pool/${2##*/}";;
-		*) return 1;;
-	esac
-}
+# Model RBD's no-replace rename with a hard link. The inode is the immutable
+# image identity; the file holds the image metadata. Run a second creator at
+# each boundary, either while the first is paused or after it disappears.
+. "$(dirname "$0")/volctl-ceph"
+root=$(mktemp -d)
+trap 'rm -rf -- "$root"' EXIT
 claim_name=pvc-11111111-2222-3333-4444-555555555555
-parse_opts() { NAME=$claim_name; CLASS=persistent; LIFECYCLE=persistent; }
+claim=$(ceph_claim_id "$claim_name")
+ceph_valid_vol "$claim"
+parse_opts() { NAME=$claim_name; CLASS=persistent; LIFECYCLE=persistent; JSON=1; }
 require_environment() { :; }
 volume_crypto_check() { :; }
 volume_crypto_raw_size() { printf '%s\n' $(($1 + 16777216)); }
-volume_crypto_format() { [ "$format_ok" = yes ]; }
-ceph_map() { printf '%s\n' /dev/rbd1; }
-ceph_unmap() { :; }
-images() { ls "$pool" | grep -c '^vol-'; }
 
-# A completed image is published under its stable claim ID.
-format_ok=yes
-claim=$(ceph_claim_id "$claim_name")
-ceph_valid_vol "$claim"
-[ "$(ceph_create 1M)" = "$claim" ]
-[ "$(images)" = 1 ]
-# A retry after the stamp, before the caller saw the volume, creates nothing.
-before=$(cat "$pool/$claim")
-if (ceph_create 1M) >/dev/null 2>&1; then die 'second image for one claim'; fi
-[ "$(images)" = 1 ] && [ "$(cat "$pool/$claim")" = "$before" ]
-# A failed create leaves nothing behind.
-rm "$pool/$claim"
-format_ok=no
-if (ceph_create 1M) >/dev/null 2>&1; then die 'failed format accepted'; fi
-[ ! -e "$pool/$claim" ]
+checkpoint() {
+	[ "$step" = "$1" ] || return 0
+	: >"$pool/.hit"
+	case "$mode" in
+		die) exit 88;;
+		race) (step=; ceph_create 1M) >"$pool/.result" 2>"$pool/.err" || :;;
+	esac
+}
+ceph_rbd() {
+	local src dst
+	case "$1" in
+		create)
+			for src do :; done
+			src=$pool/${src##*/}
+			(set -C; printf '{}\n' >"$src") || return 1
+			checkpoint create;;
+		image-meta)
+			case "$2" in
+				list) cat "$pool/${5##*/}";;
+				set) stub_meta "$5" >"$pool/${3##*/}" || return 1; checkpoint stamp;;
+			esac;;
+		list) ls "$pool" | jq -R . | jq -s .;;
+		info) printf '{"id":"%s"}\n' "$(stat -c %i "$pool/${4##*/}")";;
+		rename)
+			src=$pool/${2##*/}; dst=$pool/${3##*/}
+			ln "$src" "$dst" 2>/dev/null || return 1
+			[ "$mode" != ambiguous ] || return 1
+			rm "$src" || return 1
+			checkpoint rename;;
+		rm)
+			src=$pool/${2##*/}
+			[ ! -e "$src.mapped" ] && rm "$src";;
+		*) return 1;;
+	esac
+}
+ceph_map() {
+	: >"$pool/$1.mapped"
+	checkpoint map
+	printf '%s\n' "$pool/$1"
+}
+ceph_unmap() {
+	# A crash inside the map command substitution also stops the parent.
+	if [ "$mode:$step" = die:map ]; then exit 88; fi
+	rm -f "$pool/$1.mapped"
+	checkpoint unmap
+}
+volume_crypto_format() {
+	[ "$1" = "$claim" ] && [ -e "$2.mapped" ] && [ "$mode" != fail_format ] || return 1
+	printf '%s\n' "$step" >"$2"
+	checkpoint format
+}
+volume_crypto_verify() {
+	[ "$(cat "$2")" = "$step" ] && [ "$mode" != fail_verify ] || return 1
+	checkpoint verify
+}
+
+for mode in race die; do
+	for step in create map format verify unmap stamp rename; do
+		pool=$root/$mode-$step
+		mkdir "$pool"
+		rc=0
+		(ceph_create 1M) >"$pool/.first" 2>"$pool/.first-err" || rc=$?
+		[ -e "$pool/.hit" ] || die "missed $mode:$step"
+		if [ "$mode" = die ]; then
+			[ "$rc" = 88 ] || die "unexpected crash status $rc at $step"
+			(step=; ceph_create 1M) >"$pool/.result" 2>"$pool/.err" || :
+		else
+			[ "$(ls "$pool")" = "$claim" ] || die "leaked staging image at $step"
+			if [ "$step" = rename ]; then
+				[ "$rc" = 0 ] && [ "$(cat "$pool/.first")" = "$claim" ] || die 'first winner lost'
+			else
+				[ "$rc" = 1 ] || die "first creator did not lose at $step"
+			fi
+		fi
+		if [ "$step" = rename ]; then
+			[ ! -s "$pool/.result" ] || die 'second publish succeeded'
+		else
+			[ "$(cat "$pool/.result")" = "$claim" ] || die "retry failed at $mode:$step"
+		fi
+		ceph_list --json | jq -e --arg id "$claim" --arg name "$claim_name" \
+			'length == 1 and .[0].id == $id and .[0].name == $name and .[0].state == "available"' >/dev/null || die "bad inventory at $mode:$step"
+	done
+done
+
+step=
+for mode in fail_format fail_verify ambiguous; do
+	pool=$root/$mode
+	mkdir "$pool"
+	if (ceph_create 1M) >/dev/null 2>&1; then die "$mode reported success"; fi
+	if [ "$mode" = ambiguous ]; then
+		[ "$(stat -c %h "$pool/$claim")" = 2 ] || die 'removed a possible alias of the winner'
+	else
+		[ -z "$(ls "$pool")" ] || die "$mode left an image behind"
+	fi
+done

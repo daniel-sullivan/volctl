@@ -39,7 +39,6 @@ type fakeHost struct {
 	hung      bool          // operations are never answered
 	loseReply bool          // the next create runs, then the host goes down before answering
 	slowList  time.Duration // how long list takes to answer
-	hangList  bool
 	vols      map[string]*fakeVol
 }
 
@@ -123,10 +122,7 @@ func (f *fakeStorage) run(host string, args []string) *fakeOp {
 	if args[0] == "create" {
 		f.creates = append(f.creates, host)
 	}
-	if h.down || h.hung || (args[0] == "list" && h.hangList) {
-		if h.hangList && args[0] == "list" {
-			op.delay = 24 * time.Hour
-		}
+	if h.down || h.hung {
 		return op
 	}
 	fail := func(format string, a ...any) *fakeOp {
@@ -253,9 +249,11 @@ func TestHungHostIsDownAndSlowListIsNot(t *testing.T) {
 	t.Parallel()
 	storage, ops := newFakeStorage("a", "b")
 	storage.set("a", func(h *fakeHost) { h.hung = true })
-	storage.set("b", func(h *fakeHost) { h.slowList = probeTimeout + time.Second })
+	storage.set("b", func(h *fakeHost) { h.slowList = 11 * time.Second })
 	c := zfsController(ops, []string{"a", "b"}, claim("data", "1"))
-	if _, err := c.CreateVolume(context.Background(), createRequest("pvc-uid-1")); err != nil {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	if _, err := c.CreateVolume(ctx, createRequest("pvc-uid-1")); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(storage.creates, []string{"b"}) {
@@ -265,13 +263,19 @@ func TestHungHostIsDownAndSlowListIsNot(t *testing.T) {
 
 func TestListStopsWhenHostFailsAfterProbe(t *testing.T) {
 	t.Parallel()
-	storage, ops := newFakeStorage("a")
-	storage.set("a", func(h *fakeHost) { h.hangList = true })
-	c := zfsController(ops, []string{"a"}, claim("data", "1"))
+	storage, ops := newFakeStorage("a", "b")
+	storage.set("a", func(h *fakeHost) { h.slowList = 5 * time.Second })
+	c := zfsController(ops, []string{"a", "b"}, claim("data", "1"))
+	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer cancel()
 	start := time.Now()
-	_, err := c.CreateVolume(context.Background(), createRequest("pvc-uid-1"))
-	if status.Code(err) != codes.Unavailable || time.Since(start) > 14*time.Second {
-		t.Fatalf("hung list: error %v, elapsed %v", err, time.Since(start))
+	_, err := c.CreateVolume(ctx, createRequest("pvc-uid-1"))
+	if status.Code(err) != codes.DeadlineExceeded || time.Since(start) > 2*time.Second || len(storage.creates) != 0 {
+		t.Fatalf("hung list: error %v, elapsed %v, creates %v", err, time.Since(start), storage.creates)
+	}
+	storage.set("a", func(h *fakeHost) { h.slowList = 0 })
+	if _, err := c.CreateVolume(t.Context(), createRequest("pvc-uid-1")); err != nil {
+		t.Fatalf("retry after deadline: %v", err)
 	}
 }
 

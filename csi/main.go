@@ -28,6 +28,7 @@ func main() {
 	mode := flag.String("mode", "", "controller or node")
 	backends := flag.String("backends", "", "pool=node@ip,... pools (required), the node whose agent serves each, and its NVMe/TCP address (controller)")
 	nodeHostLabel := flag.String("node-host-label", "apollo.regali.co.jp/physical-host", "Kubernetes node label naming its physical volctl agent (controller)")
+	cephFailover := flag.Bool("ceph-failover", false, "allow shared Ceph takeover after auditing all mappings")
 	defaultPool := flag.String("default-pool", "", "pool for StorageClasses without parameters.pool; default the first --backends pool (controller)")
 	nodeName := flag.String("node-name", os.Getenv("NODE_NAME"), "this node (agent)")
 	owner := flag.String("owner", "", "stable creating-cluster identity (agent or incus-host)")
@@ -130,7 +131,7 @@ func main() {
 	case "controller":
 		kc := kubeClients()
 		ops := &opClient{dc: kc.dyn}
-		c := &controller{backends: map[string]*volctl{}, servers: map[string]map[string]*volctl{}, defaultPool: *defaultPool, nodeServer: nodeServerResolver(kc.cs, *nodeHostLabel), kube: kc.cs}
+		c := &controller{cephFailover: *cephFailover, backends: map[string]*volctl{}, servers: map[string]map[string]*volctl{}, defaultPool: *defaultPool, nodeServer: nodeServerResolver(kc.cs, *nodeHostLabel), kube: kc.cs}
 		for _, kv := range strings.Split(*backends, ",") {
 			pool, rest, ok := strings.Cut(strings.TrimSpace(kv), "=")
 			node, ip, ok2 := strings.Cut(rest, "@")

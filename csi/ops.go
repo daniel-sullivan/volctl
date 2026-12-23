@@ -184,7 +184,9 @@ func (c *opClient) detach(ctx context.Context, host, pool string, va *storagev1.
 	if err != nil {
 		return err
 	}
-	r, err := c.waitUntil(ctx, name, time.After(probeTimeout), phaseRunning)
+	// Leave room in external-attacher's 15s RPC for inventory and API cleanup.
+	// A claimed request may be stuck in Ceph even though Kubernetes works.
+	r, err := c.waitUntil(ctx, name, time.After(6*time.Second))
 	if err == nil && r.Phase == "" {
 		res := c.dc.Resource(opGVR)
 		op, getErr := res.Get(ctx, name, metav1.GetOptions{})
@@ -193,7 +195,7 @@ func (c *opClient) detach(ctx context.Context, host, pool string, va *storagev1.
 			return getErr
 		}
 		r = resultOf(op)
-		if r.Phase == "" {
+		if r.Phase == "" || r.Phase == phaseRunning {
 			// Race a late agent claim atomically. A conflict means retry;
 			// only krbd can fence the old client on subsequent publish.
 			uid, rv := op.GetUID(), op.GetResourceVersion()
@@ -204,9 +206,6 @@ func (c *opClient) detach(ctx context.Context, host, pool string, va *storagev1.
 		}
 	}
 	defer c.remove(name)
-	if err == nil && r.Phase == phaseRunning {
-		r, err = c.wait(ctx, name)
-	}
 	if err != nil {
 		return fmt.Errorf("%s: detach %s: %w", host, id, err)
 	}

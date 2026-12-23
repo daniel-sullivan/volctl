@@ -132,6 +132,20 @@ func TestCephTakeover(t *testing.T) {
 	if read(root+"/vol-ab.lock") != first {
 		t.Fatal("same generation remapped")
 	}
+	write(busy, nqnPrefix+"vol-ab")
+	now := metav1.Now()
+	old.DeletionTimestamp = &now
+	old.Finalizers = []string{"test"}
+	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(old)
+	must(err)
+	_, err = vas.Update(ctx, &unstructured.Unstructured{Object: obj}, metav1.UpdateOptions{})
+	must(err)
+	op := &unstructured.Unstructured{}
+	op.SetAnnotations(map[string]string{attachmentName: old.Name, attachmentUID: string(old.UID)})
+	detach := []string{"csi-detach", "vol-ab", "nqn.old"}
+	if _, err := a.runAttachment(ctx, a.hostCommand(ctx, "pool", detach...), op, detach); err == nil || read(root+"/a/vol-ab.export") != "nqn.old" {
+		t.Fatal("guarded detach bypassed a live initiator")
+	}
 	drop("old")
 	next := add("next", "b")
 	if err := attach(b, next, "vol-ab"); err == nil || !strings.Contains(err.Error(), "RBD lock holder: "+first) {
@@ -168,7 +182,7 @@ func TestCephTakeover(t *testing.T) {
 }
 
 func TestDetachAcknowledgment(t *testing.T) {
-	for _, tc := range []string{"silent", "late-claim", "slow", "api-failure", "zfs"} {
+	for _, tc := range []string{"silent", "claimed-hung", "off", "late-claim", "slow", "api-failure", "zfs"} {
 		t.Run(tc, func(t *testing.T) {
 			t.Parallel()
 			old := drainAttachment("old")
@@ -188,6 +202,7 @@ func TestDetachAcknowledgment(t *testing.T) {
 				delete(f.hosts["a"].vols, "vol-ab")
 			}
 			c := zfsController(ops, []string{"a", "b"}, pv, old)
+			c.cephFailover = tc != "off"
 			dc := ops.dc.(*dynamicfake.FakeDynamicClient)
 			var pending *unstructured.Unstructured
 			dc.PrependReactor("create", "volctloperations", func(a ktesting.Action) (bool, runtime.Object, error) {
@@ -198,7 +213,7 @@ func TestDetachAcknowledgment(t *testing.T) {
 					return false, nil, nil
 				}
 				if args[0] != "detach" {
-					if tc == "slow" {
+					if tc == "slow" || tc == "claimed-hung" {
 						return false, nil, nil
 					}
 					// This agent didn't answer the inventory probe either.
@@ -216,6 +231,9 @@ func TestDetachAcknowledgment(t *testing.T) {
 					return false, nil, nil
 				}
 				reads++
+				if tc == "claimed-hung" {
+					_ = unstructured.SetNestedField(pending.Object, phaseRunning, "status", "phase")
+				}
 				if tc == "slow" {
 					return true, opObject("detach", phaseRunning, &fakeOp{}), nil
 				}
@@ -254,16 +272,45 @@ func TestDetachAcknowledgment(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
 			_, err := c.ControllerUnpublishVolume(ctx, &csi.ControllerUnpublishVolumeRequest{VolumeId: "vol-ab", NodeId: "nqn.old"})
-			if tc == "silent" {
+			if tc == "silent" || tc == "claimed-hung" {
 				if err != nil || !cancelled || reads < 2 || time.Since(start) < probeTimeout {
 					t.Fatalf("unconfirmed silence: %v, %v, %d reads", err, cancelled, reads)
 				}
 				return
 			}
-			want := map[string]string{"late-claim": "claim conflict", "slow": "still mounted", "api-failure": "API unavailable", "zfs": "local ZFS volumes wait"}[tc]
+			want := map[string]string{"off": "context deadline exceeded", "late-claim": "claim conflict", "slow": "still mounted", "api-failure": "API unavailable", "zfs": "local ZFS volumes wait"}[tc]
 			if err == nil || !strings.Contains(err.Error(), want) || cancelled != (tc == "late-claim") {
 				t.Fatalf("detach: %v, cancelled %v", err, cancelled)
 			}
 		})
+	}
+}
+
+func TestLookupWithOneCephClientHung(t *testing.T) {
+	f, ops := newFakeStorage("a", "b")
+	for _, h := range f.hosts {
+		h.ceph = true
+		h.vols["vol-ab"] = &fakeVol{state: "available"}
+	}
+	f.hosts["a"].slowList = 4 * time.Second
+	c := zfsController(ops, []string{"a", "b"})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if v, _, err := c.locate(ctx, func(v vol) bool { return v.ID == "vol-ab" }); err != nil || v == nil {
+		t.Fatalf("healthy shared copy not used: %v", err)
+	}
+}
+
+func TestFailedOperationClaimCannotRun(t *testing.T) {
+	dir := t.TempDir()
+	dc := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	a := agent{dc: dc}
+	// Claim GET fails: this operation no longer exists.
+	o := opObject("gone", "", &fakeOp{})
+	_ = unstructured.SetNestedStringSlice(o.Object, []string{"list"}, "spec", "args")
+	a.volctl = []string{"sh", "-c", "touch " + filepath.Join(dir, "executed")}
+	a.execute(t.Context(), o)
+	if _, err := os.Stat(filepath.Join(dir, "executed")); !os.IsNotExist(err) {
+		t.Fatal("executed without claiming the operation")
 	}
 }

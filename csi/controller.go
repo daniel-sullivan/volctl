@@ -36,13 +36,14 @@ const (
 // only the id: every call locates the volume afresh, and the node is told where to connect.
 type controller struct {
 	csi.UnimplementedControllerServer
-	backends    map[string]*volctl
-	servers     map[string]map[string]*volctl // pool -> physical agent -> backend
-	nodeServer  func(context.Context, string) (string, error)
-	kube        kubernetes.Interface
-	order       []string // backend names, stable iteration order
-	defaultPool string
-	mu          sync.Mutex // volctl locks per host; this keeps create-if-absent atomic across hosts
+	backends     map[string]*volctl
+	servers      map[string]map[string]*volctl // pool -> physical agent -> backend
+	nodeServer   func(context.Context, string) (string, error)
+	kube         kubernetes.Interface
+	order        []string // backend names, stable iteration order
+	defaultPool  string
+	cephFailover bool
+	mu           sync.Mutex // volctl locks per host; this keeps create-if-absent atomic across hosts
 	// fenced reports a volume the migrator is moving: attaching it must wait
 	fenced func(volID string) (bool, string)
 }
@@ -68,16 +69,16 @@ func (c *controller) scanPool(ctx context.Context, pool string) (live, migrated 
 		kind    string
 		err     error
 	}
-	results := make([]inventory, len(nodes))
-	var wg sync.WaitGroup
-	for i, node := range nodes {
+	ctx, cancelScan := context.WithCancel(ctx)
+	defer cancelScan()
+	results := make(chan inventory, len(nodes))
+	for _, node := range nodes {
 		b := c.servers[pool][node]
 		if b == nil {
 			b = c.backends[pool]
 		}
-		wg.Go(func() {
-			result := &results[i]
-			result.b = b
+		go func() {
+			result := inventory{b: b}
 			// Only the reachability probe has a short deadline. Listing a large
 			// pool may take the rest of the caller's budget.
 			probe, cancel := context.WithTimeout(ctx, probeTimeout)
@@ -86,14 +87,24 @@ func (c *controller) scanPool(ctx context.Context, pool string) (live, migrated 
 			if result.err == nil {
 				result.volumes, result.err = b.listContext(ctx)
 			}
-		})
+			results <- result
+		}()
 	}
-	wg.Wait()
-	if ctx.Err() != nil {
-		// A timed-out inventory says nothing about which hosts are down.
-		return
+	var ordered []inventory
+	for range nodes {
+		result := <-results
+		if ctx.Err() != nil {
+			return
+		}
+		// The first complete shared inventory covers every RBD image.
+		if result.err == nil && strings.TrimSpace(result.kind) == "ceph" {
+			ordered = []inventory{result}
+			break
+		}
+		ordered = append(ordered, result)
 	}
-	for _, result := range results {
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].b.node < ordered[j].b.node })
+	for _, result := range ordered {
 		b, vs, kind := result.b, result.volumes, result.kind
 		if result.err != nil {
 			down = append(down, fmt.Sprintf("%s@%s (%v)", pool, b.node, result.err))
@@ -516,7 +527,7 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 		}
 		l.b = b
 	}
-	shared := l.v.Backend == "ceph" && len(c.servers[l.b.name]) > 1
+	shared := c.cephFailover && l.v.Backend == "ceph" && len(c.servers[l.b.name]) > 1
 	if err := l.b.ops.detach(ctx, l.b.node, l.b.name, va, id, node, shared); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}

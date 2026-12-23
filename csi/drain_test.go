@@ -88,6 +88,7 @@ func TestDrain(t *testing.T) {
 				}
 				if tc.down {
 					storage.hosts["b"].down = true
+					// down injects an API read failure, not a silent operation.
 					if err := detach(); err == nil || !strings.Contains(err.Error(), "host unreachable") {
 						t.Fatalf("unreachable detach: %v", err)
 					}

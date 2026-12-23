@@ -723,12 +723,12 @@ cmd=$1; shift 2>/dev/null
 # flock, before either backend mutates the export. EOF aborts the command.
 guarded=
 case "$cmd" in
-	csi-attach|csi-detach) guarded=yes; cmd=${cmd#csi-} ;;
+	csi-attach|csi-detach|csi-reconcile-attachment|csi-retire-legacy) guarded=yes; cmd=${cmd#csi-} ;;
 esac
 check_attachment() {
 	[ -n "$guarded" ] || return 0
 	echo locked
-	IFS= read -r decision || die "attachment check interrupted"
+	read -r decision ATTACHMENT_UID ATTACHMENT_NAME || die "attachment check interrupted"
 	case "$decision" in
 		run) return 0 ;;
 		skip) exit 0 ;;

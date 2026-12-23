@@ -25,9 +25,13 @@ import (
 	mount "k8s.io/mount-utils"
 )
 
-type incusRequest struct{ Volume, Pool, ServingHost, Traddr, Guest, FSType string }
-type incusBackend struct{ pool, host, target string }
+type incusRequest struct{ Volume, Pool, ServingHost, Traddr, Guest, FSType, AttachmentUID string }
+type incusBackend struct {
+	pool, host, target string
+	ceph               bool
+}
 type incusService struct {
+	socket                                        string
 	environment, project, root, guestRoot, expose string
 	guests                                        map[string]bool
 	backends                                      []incusBackend
@@ -35,6 +39,7 @@ type incusService struct {
 	node                                          *node
 	mu                                            sync.Mutex
 	testOps                                       *attachmentOps
+	agent                                         *agent
 }
 
 var incusGuestName = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9-]*$")
@@ -84,6 +89,7 @@ func (s *incusService) volumePool(ctx context.Context, r incusRequest) (incusBac
 					return incusBackend{}, fmt.Errorf("ambiguous attachment for %s", r.Volume)
 				}
 				found = b
+				found.ceph = v.Backend == "ceph"
 			}
 		}
 	}
@@ -289,6 +295,7 @@ type attachmentOps struct {
 	unmount      func(string) error
 	connected    func(string) bool
 	connect      func(string, string) (string, error)
+	exclusive    func(string) (*os.File, error)
 	disconnect   func(string) error
 	cap          func(string, string) error
 	mountBacking func(string, string, string) error
@@ -311,7 +318,7 @@ func (s *incusService) attachmentOps() attachmentOps {
 		},
 		prepare:   func(p string) error { return os.MkdirAll(p, 0750) },
 		unmount:   func(p string) error { return mount.CleanupMountPoint(p, s.node.m, true) },
-		connected: func(q string) bool { return subsystemDir(q) != "" }, connect: s.node.connect, disconnect: s.node.disconnect, cap: capIO,
+		connected: func(q string) bool { return subsystemDir(q) != "" }, connect: s.node.connect, exclusive: exclusiveNVMe, disconnect: s.node.disconnect, cap: capIO,
 		mountBacking: func(dev, path, fs string) error {
 			return s.node.m.FormatAndMount(dev, path, fs, []string{"nosuid", "nodev"})
 		},
@@ -358,12 +365,22 @@ func (s *incusService) attach(ctx context.Context, r incusRequest) (retErr error
 	if r.Pool == "" {
 		return fmt.Errorf("pool required")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	o := s.attachmentOps()
 	b, err := o.pool(ctx, r)
 	if err != nil {
 		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b.ceph {
+		f, err := s.agent.lockHost()
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		if err := s.checkStage(r, b); err != nil {
+			return err
+		}
 	}
 	view, backing := s.view(r), filepath.Join(s.root, r.Volume)
 	q := nqnPrefix + r.Volume
@@ -423,6 +440,11 @@ func (s *incusService) attach(ctx context.Context, r incusRequest) (retErr error
 			retErr = errors.Join(retErr, fmt.Errorf("attachment rollback: %w", err))
 		}
 	}()
+	if b.ceph {
+		if err := s.checkStage(r, b); err != nil {
+			return err
+		}
+	}
 	dev, err := o.connect(q, b.target)
 	if err != nil {
 		return err
@@ -670,7 +692,7 @@ func (n *node) incusAttachment(req interface {
 }) incusRequest {
 	pub := req.GetPublishContext()
 	return incusRequest{Volume: req.GetVolumeId(), Guest: n.incusGuest, FSType: req.GetVolumeCapability().GetMount().GetFsType(),
-		Pool: pub["pool"], ServingHost: pub["serving-host"], Traddr: pub["traddr"]}
+		AttachmentUID: pub[attachmentUID], Pool: pub["pool"], ServingHost: pub["serving-host"], Traddr: pub["traddr"]}
 }
 
 func (n *node) incusStage(ctx context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
@@ -710,7 +732,7 @@ func parseIncusBackends(input string) ([]incusBackend, error) {
 				return nil, fmt.Errorf("duplicate backend %s@%s", pool, host)
 			}
 		}
-		out = append(out, incusBackend{pool, host, ip})
+		out = append(out, incusBackend{pool: pool, host: host, target: ip})
 	}
 	return out, nil
 }

@@ -9,6 +9,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"os"
@@ -28,11 +29,13 @@ func main() {
 	mode := flag.String("mode", "", "controller or node")
 	backends := flag.String("backends", "", "pool=node@ip,... pools (required), the node whose agent serves each, and its NVMe/TCP address (controller)")
 	nodeHostLabel := flag.String("node-host-label", "apollo.regali.co.jp/physical-host", "Kubernetes node label naming its physical volctl agent (controller)")
+	cephFailover := flag.Bool("ceph-failover", false, "allow shared Ceph takeover after auditing all mappings")
 	defaultPool := flag.String("default-pool", "", "pool for StorageClasses without parameters.pool; default the first --backends pool (controller)")
 	nodeName := flag.String("node-name", os.Getenv("NODE_NAME"), "this node (agent)")
 	owner := flag.String("owner", "", "stable creating-cluster identity (agent or incus-host)")
 	ownerEnvironment := flag.String("environment", "", "encryption environment served by this agent; empty for plaintext")
 	volctlCmd := flag.String("volctl", "nsenter -t 1 -m -- /usr/sbin/volctl", "how to run the host's volctl (agent)")
+	attachmentDir := flag.String("attachment-dir", "/run/volctl/attachments", "host-visible Ceph attachment records (agent)")
 	streamAddr := flag.String("stream-addr", "", "ip:port for migration streams; default <node InternalIP>:"+streamPort+" (agent)")
 	traddr := flag.String("target-addr", "", "NVMe/TCP target address when the controller names none (node; only for volumes attached before multi-pool support)")
 	trsvcid := flag.String("target-port", "4420", "NVMe/TCP target port (node)")
@@ -45,7 +48,25 @@ func main() {
 	incusProject := flag.String("incus-project", "", "Incus project for this environment (incus-host)")
 	incusGuests := flag.String("incus-guests", "", "comma-separated allowed guest names (incus-host)")
 	incusMountRoot := flag.String("incus-mount-root", "/var/lib/volctl/mounts", "host mount directory (incus-host)")
+	auditPool := flag.String("audit-pool", "", "Ceph pool to inspect with this owner’s Kubernetes client")
 	flag.Parse()
+	if *mode == "audit-mappings" {
+		if !environmentOK.MatchString(*owner) || *auditPool == "" {
+			log.Fatal("--owner and --audit-pool are required")
+		}
+		a := agent{dc: kubeClients().dyn, owner: *owner, attachmentDir: *attachmentDir}
+		rows, err := a.auditMappings(*auditPool)
+		if err != nil {
+			log.Fatal(err)
+		}
+		for _, row := range rows {
+			fmt.Println(row)
+		}
+		if len(rows) > 0 {
+			os.Exit(1)
+		}
+		return
+	}
 
 	if *mode == "agent" || *mode == "incus-host" {
 		if !environmentOK.MatchString(*owner) || (*ownerEnvironment != "" && !environmentOK.MatchString(*ownerEnvironment)) {
@@ -62,7 +83,7 @@ func main() {
 			}
 			addr = net.JoinHostPort(nodeIP(kc, *nodeName), streamPort)
 		}
-		a := &agent{host: *nodeName, owner: *owner, environment: *ownerEnvironment, volctl: strings.Fields(*volctlCmd), listen: addr, dc: kc.dyn}
+		a := &agent{host: *nodeName, owner: *owner, environment: *ownerEnvironment, volctl: strings.Fields(*volctlCmd), listen: addr, dc: kc.dyn, attachmentDir: *attachmentDir}
 		if len(a.volctl) == 0 {
 			log.Fatal("--volctl is required")
 		}
@@ -92,6 +113,8 @@ func main() {
 				log.Fatal("--environment must match --incus-environment")
 			}
 			s := &incusService{environment: *incusEnvironment, project: *incusProject, root: *incusMountRoot, guestRoot: *incusRoot, expose: *incusListen, guests: guests, backends: back, ops: &opClient{dc: kc.dyn}, node: n}
+			a.incus = s
+			s.agent = a
 			if err := os.MkdirAll(*incusListen, 0700); err != nil {
 				log.Fatal(err)
 			}
@@ -129,7 +152,7 @@ func main() {
 	case "controller":
 		kc := kubeClients()
 		ops := &opClient{dc: kc.dyn}
-		c := &controller{backends: map[string]*volctl{}, servers: map[string]map[string]*volctl{}, defaultPool: *defaultPool, nodeServer: nodeServerResolver(kc.cs, *nodeHostLabel), kube: kc.cs}
+		c := &controller{cephFailover: *cephFailover, backends: map[string]*volctl{}, servers: map[string]map[string]*volctl{}, defaultPool: *defaultPool, nodeServer: nodeServerResolver(kc.cs, *nodeHostLabel), kube: kc.cs}
 		for _, kv := range strings.Split(*backends, ",") {
 			pool, rest, ok := strings.Cut(strings.TrimSpace(kv), "=")
 			node, ip, ok2 := strings.Cut(rest, "@")

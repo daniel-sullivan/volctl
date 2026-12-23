@@ -220,6 +220,49 @@ unprivileged guest gets an idmapped filesystem, not a key or raw device. The
 controller records the serving host in Kubernetes VolumeAttachment metadata;
 unpublishing removes the export and closes the mapping on that host.
 
+For Ceph failover, set `mon_osd_blocklist_default_expire` to `31536000` on
+the Ceph monitors before upgrading volctl. A host away for longer than a year
+must be reinstalled before returning. The project's Ceph client needs
+`mon 'profile rbd'` and pool-scoped `osd 'profile rbd pool=<pool>'`.
+Kubernetes' unhealthy-node eviction and force-detach can initiate recovery.
+When the attachment is deleting, the controller submits a detach. The agent
+acknowledges it before waiting on the host lock. With the controller's
+`--ceph-failover` flag enabled, after six seconds without completion on a
+shared Ceph pool the controller re-reads the operation. It can cancel a
+pending or still-running operation only with matching UID and resource
+version. API errors, conflicts and failed replies require retry. If a host
+can answer but immediately reports a Ceph failure, Kubernetes retries until
+Ceph is reachable or the host stops answering. A guest still using its disk
+keeps it. A stalled
+host cannot prevent another from returning the complete Ceph inventory.
+A replacement krbd map waits while the old lock holder has a watch; after its
+watch expires krbd blocklists that client before breaking the lock. StatefulSets
+need Kubernetes' out-of-service procedure or their own node remediation.
+Local ZFS volumes wait for their original host.
+
+Each new mapping uses krbd's `noshare` option so fencing one volume does not
+fence another. Failover defaults to off. Give the host agents list access to
+PersistentVolumes and get/list access to VolumeAttachments. Mount the host's
+/run/volctl/attachments at --attachment-dir outside any service's removable
+RuntimeDirectory. Upgrade scripts, agents, controller and node plugin, then
+cycle legacy mappings to obtain fresh attachment UIDs. On every physical host
+run the following for each project, with its agent's KUBECONFIG:
+
+    volctl-csi --mode=audit-mappings --owner="$OWNER" --audit-pool="$POOL"
+
+The audit lists unrecorded mappings, shared clients and stale attachment UIDs.
+It exits nonzero until clear. Enable `--ceph-failover` on controllers only
+after every audit succeeds. Existing publish contexts without UIDs continue
+to work on their original, unrecorded exports.
+
+Incus staging checks the local UID under the same lock as export retirement.
+Every 15 seconds agents retry obsolete attachments. Any configured guest disk, even on a stopped guest, is preserved. If the guest disappears, the agent
+removes the guest view, backing mount and NVMe controller before retiring
+the export, LUKS and RBD mappings. For pre-upgrade mounts without UID records,
+it preserves volumes that still have a PersistentVolume. Cleanup never deletes
+an image.
+See [the two-host krbd check](docs/ceph-failover.md).
+
 For both ZFS and Ceph, give each agent permission to `get`
 `volumeattachments` in `storage.k8s.io`. CSI attach and detach operations carry
 the attachment name and UID in annotations. Under the host lock the agent

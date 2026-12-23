@@ -2,13 +2,16 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
@@ -16,8 +19,10 @@ import (
 )
 
 const (
-	mib         = int64(1) << 20
-	defaultSize = int64(1) << 30
+	// Discovery must fit well inside the provisioner’s 15s RPC budget.
+	probeTimeout = 4 * time.Second
+	mib          = int64(1) << 20
+	defaultSize  = int64(1) << 30
 	// stateMigrated marks a copy left behind on the source pool by a migration (rollback only):
 	// never served, deleted together with the volume.
 	stateMigrated = "migrated"
@@ -33,6 +38,7 @@ type controller struct {
 	nodeServer  func(context.Context, string) (string, error)
 	kube        kubernetes.Interface
 	order       []string // backend names, stable iteration order
+	started     time.Time
 	defaultPool string
 	mu          sync.Mutex // volctl locks per host; this keeps create-if-absent atomic across hosts
 	// fenced reports a volume the migrator is moving: attaching it must wait
@@ -45,7 +51,7 @@ type located struct {
 }
 
 // scanPool lists each independent ZFS host and deduplicates shared Ceph pools.
-func (c *controller) scanPool(pool string) (live, migrated []located, down []string) {
+func (c *controller) scanPool(pool string) (live, migrated []located, down []string, reachable []*volctl, cephSeen bool) {
 	nodes := make([]string, 0, len(c.servers[pool]))
 	for node := range c.servers[pool] {
 		nodes = append(nodes, node)
@@ -54,22 +60,38 @@ func (c *controller) scanPool(pool string) (live, migrated []located, down []str
 	if len(nodes) == 0 && c.backends[pool] != nil {
 		nodes = append(nodes, c.backends[pool].node)
 	}
-	cephSeen := false
-	for _, node := range nodes {
+	type inventory struct {
+		b       *volctl
+		volumes []vol
+		kind    string
+		err     error
+	}
+	results := make([]inventory, len(nodes))
+	var wg sync.WaitGroup
+	for i, node := range nodes {
 		b := c.servers[pool][node]
 		if b == nil {
 			b = c.backends[pool]
 		}
-		vs, err := b.list()
-		if err != nil {
-			down = append(down, fmt.Sprintf("%s@%s (%v)", pool, node, err))
+		wg.Go(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+			defer cancel()
+			result := &results[i]
+			result.b = b
+			result.volumes, result.err = b.listContext(ctx)
+			if result.err == nil {
+				result.kind, result.err = b.ops.run(ctx, b.node, b.name, "locate-zfs-attachment", "vol-0", "nqn.probe")
+			}
+		})
+	}
+	wg.Wait()
+	for _, result := range results {
+		b, vs, kind := result.b, result.volumes, result.kind
+		if result.err != nil {
+			down = append(down, fmt.Sprintf("%s@%s (%v)", pool, b.node, result.err))
 			continue
 		}
-		kind, err := b.run("locate-zfs-attachment", "vol-0", "nqn.probe")
-		if err != nil {
-			down = append(down, fmt.Sprintf("%s@%s (%v)", pool, node, err))
-			continue
-		}
+		reachable = append(reachable, b)
 		if strings.TrimSpace(kind) == "ceph" {
 			if cephSeen {
 				continue
@@ -92,7 +114,7 @@ func (c *controller) scanPool(pool string) (live, migrated []located, down []str
 
 func (c *controller) scan() (live, migrated []located, down []string) {
 	for _, pool := range c.order {
-		l, m, d := c.scanPool(pool)
+		l, m, d, _, _ := c.scanPool(pool)
 		live = append(live, l...)
 		migrated = append(migrated, m...)
 		down = append(down, d...)
@@ -186,6 +208,53 @@ func (c *controller) saveServingHost(ctx context.Context, id, host string) (stri
 	return host, err
 }
 
+const placementAnnotation = "volctl.io/create-on"
+
+// The external provisioner names volumes pvc-<UID>. Persist the decision
+// before dispatch so a lost reply cannot send a retry to another host.
+func (c *controller) reserveHost(ctx context.Context, name, pool string, chosen *volctl, reachable []*volctl, degraded bool) (*volctl, error) {
+	if c.kube == nil || !strings.HasPrefix(name, "pvc-") {
+		if degraded {
+			return nil, status.Error(codes.Unavailable, "incomplete inventory and no PVC identity")
+		}
+		return chosen, nil
+	}
+	claims, err := c.kube.CoreV1().PersistentVolumeClaims("").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, status.Errorf(codes.Unavailable, "find claim: %v", err)
+	}
+	for i := range claims.Items {
+		claim := &claims.Items[i]
+		if "pvc-"+string(claim.UID) != name {
+			continue
+		}
+		if claim.DeletionTimestamp != nil || claim.Spec.VolumeName != "" {
+			return nil, status.Error(codes.FailedPrecondition, "claim deleted or already bound")
+		}
+		if at := claim.Annotations[placementAnnotation]; at != "" {
+			for _, b := range reachable {
+				if at == pool+"@"+b.node {
+					return b, nil
+				}
+			}
+			return nil, status.Errorf(codes.Unavailable, "recorded host %s unavailable", at)
+		}
+		// An older driver might have already attempted this claim. Require
+		// complete discovery before assigning such an unmarked claim.
+		if degraded && !claim.CreationTimestamp.Time.After(c.started) {
+			return nil, status.Error(codes.Unavailable, "need complete inventory for pre-existing claim")
+		}
+		at := pool + "@" + chosen.node
+		patch, _ := json.Marshal(map[string]any{"metadata": map[string]any{"resourceVersion": claim.ResourceVersion, "uid": claim.UID, "annotations": map[string]string{placementAnnotation: at}}})
+		saved, err := c.kube.CoreV1().PersistentVolumeClaims(claim.Namespace).Patch(ctx, claim.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+		if err != nil || saved.Annotations[placementAnnotation] != at {
+			return nil, status.Errorf(codes.Unavailable, "record placement: %v", err)
+		}
+		return chosen, nil
+	}
+	return nil, status.Errorf(codes.Unavailable, "no claim found for %s", name)
+}
+
 func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
 	name := req.GetName()
 	if name == "" || !argOK.MatchString(name) {
@@ -228,10 +297,7 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// An unreachable ZFS host could contain an earlier attempt.
-	live, _, down := c.scanPool(pool)
-	if len(down) > 0 {
-		return nil, status.Errorf(codes.Unavailable, "pool %s: %s", pool, strings.Join(down, ", "))
-	}
+	live, _, down, reachable, shared := c.scanPool(pool)
 	var existing *located
 	counts := map[string]int{}
 	for _, l := range live {
@@ -244,25 +310,21 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 			existing = &copy
 		}
 	}
-	nodes := make([]string, 0, len(c.servers[pool]))
-	for node := range c.servers[pool] {
-		nodes = append(nodes, node)
-	}
-	sort.Strings(nodes)
-	if len(nodes) > 0 {
-		b = nil
-	}
-	for _, node := range nodes {
-		candidate := c.servers[pool][node]
-		if _, err := candidate.list(); err != nil {
-			continue
-		}
-		if b == nil || counts[node] < counts[b.node] || (counts[node] == counts[b.node] && node < b.node) {
+	b = nil
+	for _, candidate := range reachable {
+		if b == nil || counts[candidate.node] < counts[b.node] {
 			b = candidate
 		}
 	}
+	if existing == nil && !shared && len(c.servers[pool]) > 1 && b != nil {
+		var err error
+		b, err = c.reserveHost(ctx, name, pool, b, reachable, len(down) > 0)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if b == nil {
-		return nil, status.Errorf(codes.Unavailable, "pool %s has no reachable agent", pool)
+		return nil, status.Errorf(codes.Unavailable, "pool %s has no reachable agent: %v", pool, down)
 	}
 	if existing != nil {
 		if existing.v.Environment != environment {
@@ -386,17 +448,19 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 	if l == nil {
 		return &csi.ControllerUnpublishVolumeResponse{}, nil
 	}
-	if l.v.Backend != "ceph" && (l.v.Host == "" || (node != "" && l.v.Host != node)) {
+	if l.v.Backend != "ceph" && l.v.Host != "" && node != "" && l.v.Host != node {
 		return &csi.ControllerUnpublishVolumeResponse{}, nil
 	}
 	args := []string{"detach", id}
+	if node != "" {
+		args = append(args, node)
+	}
 	if l.v.Backend == "ceph" {
 		// Recheck the attachment under the physical target's lock, not only
 		// against this controller's earlier scan.
 		if node == "" {
 			return nil, status.Error(codes.FailedPrecondition, "Ceph detach requires node identity")
 		}
-		args = append(args, node)
 		if len(c.servers[l.b.name]) > 1 {
 			_, host, err := c.attachment(ctx, id)
 			if err != nil || host == "" {

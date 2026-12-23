@@ -46,15 +46,16 @@ func TestNodeServerResolver(t *testing.T) {
 
 func TestEmptyZFSAllowsMultipleAgents(t *testing.T) {
 	dc := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
-	var args string
+
 	dc.PrependReactor("create", "volctloperations", func(a ktesting.Action) (bool, runtime.Object, error) {
 		o := a.(ktesting.CreateAction).GetObject().(*unstructured.Unstructured).DeepCopy()
 		v, _, _ := unstructured.NestedStringSlice(o.Object, "spec", "args")
-		args = strings.Join(v, " ")
-		o.SetName("op")
+		args := strings.Join(v, " ")
+		o.SetName(args)
 		return true, o, nil
 	})
 	dc.PrependReactor("get", "volctloperations", func(a ktesting.Action) (bool, runtime.Object, error) {
+		args := a.(ktesting.GetAction).GetName()
 		out := "[]"
 		if strings.HasPrefix(args, "create ") {
 			out = "vol-ab"
@@ -83,19 +84,20 @@ func TestQualifiedMigrationBackend(t *testing.T) {
 
 func TestSharedZFSPoolPlacementAndDiscovery(t *testing.T) {
 	dc := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
-	var args, host, createdOn string
+	var createdOn string
 	dc.PrependReactor("create", "volctloperations", func(a ktesting.Action) (bool, runtime.Object, error) {
 		o := a.(ktesting.CreateAction).GetObject().(*unstructured.Unstructured).DeepCopy()
 		v, _, _ := unstructured.NestedStringSlice(o.Object, "spec", "args")
-		args = strings.Join(v, " ")
-		host, _, _ = unstructured.NestedString(o.Object, "spec", "host")
+		args := strings.Join(v, " ")
+		host, _, _ := unstructured.NestedString(o.Object, "spec", "host")
 		if strings.HasPrefix(args, "create ") {
 			createdOn = host
 		}
-		o.SetName("op")
+		o.SetName(host + ":" + args)
 		return true, o, nil
 	})
 	dc.PrependReactor("get", "volctloperations", func(a ktesting.Action) (bool, runtime.Object, error) {
+		host, args, _ := strings.Cut(a.(ktesting.GetAction).GetName(), ":")
 		out := "[]"
 		if strings.HasPrefix(args, "locate-zfs-attachment") {
 			out = "missing"

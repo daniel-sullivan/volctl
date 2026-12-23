@@ -507,9 +507,8 @@ func (s *incusService) detach(ctx context.Context, r incusRequest) error {
 	if source == "" && !vm && !bm && subsystemDir(nqnPrefix+r.Volume) == "" {
 		return nil
 	}
-	if err := s.checkConnection(ctx, r); err != nil {
-		return err
-	}
+	// Only local state belongs to NodeUnpublish. A reinstall can erase the
+	// remote attachment while the Incus device and mounts still exist.
 	if source != "" {
 		if source != view {
 			return fmt.Errorf("device has another source")
@@ -583,8 +582,12 @@ func (s *incusService) reconcileGuest(ctx context.Context, guest string) error {
 	if instance.Devices == nil {
 		return fmt.Errorf("missing Incus devices")
 	}
+	return s.reconcileDevices(ctx, guest, instance.Devices)
+}
+
+func (s *incusService) reconcileDevices(ctx context.Context, guest string, devices map[string]map[string]string) error {
 	o := s.attachmentOps()
-	for name := range instance.Devices {
+	for name := range devices {
 		id := strings.TrimPrefix(name, "volctl-")
 		if name == id || !incusVolumeID.MatchString(id) {
 			continue
@@ -594,16 +597,22 @@ func (s *incusService) reconcileGuest(ctx context.Context, guest string) error {
 		if err != nil {
 			return err
 		}
-		// Surviving mounts must still belong to the actual NVMe target.
-		// Stale devices are removed above and CSI stages afresh after boot.
+		// Backend confirmation is diagnostic. Never spend the guest startup
+		// deadline on it, or hold the local mount lock waiting for an agent.
 		if active {
-			if err := s.checkConnection(ctx, r); err != nil {
-				return err
-			}
+			go s.confirmMount(r)
 		}
 	}
 	return nil
 }
+func (s *incusService) confirmMount(r incusRequest) {
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+	if err := s.checkConnection(ctx, r); err != nil {
+		log.Printf("guest %s: could not confirm mounted %s: %v", r.Guest, r.Volume, err)
+	}
+}
+
 func (s *incusService) serve(guest string, w http.ResponseWriter, req *http.Request) {
 	if req.Method != http.MethodPost {
 		http.Error(w, "POST required", 405)

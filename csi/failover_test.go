@@ -332,7 +332,7 @@ func TestLookupWithOneCephClientHung(t *testing.T) {
 	c := zfsController(ops, []string{"a", "b"})
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if v, _, err := c.locate(ctx, func(v vol) bool { return v.ID == "vol-ab" }); err != nil || v == nil {
+	if v, _, err := c.locate(ctx, "vol-ab"); err != nil || v == nil {
 		t.Fatalf("healthy shared copy not used: %v", err)
 	}
 }

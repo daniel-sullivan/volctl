@@ -8,6 +8,8 @@ CONF_DIR=/unused
 NQN_PREFIX=nqn.2026-12.network.yatabe
 NVMET=/nonexistent
 published() { return 1; }
+# The two simulated hosts below have independent lock directories.
+lock_volume() { ceph_valid_vol "$1"; }
 GRACE=600
 . "$(dirname "$0")/volctl-ceph"
 die() { printf '%s\n' "$*" >&2; exit 1; }

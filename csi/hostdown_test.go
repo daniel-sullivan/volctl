@@ -35,11 +35,12 @@ type fakeVol struct {
 }
 
 type fakeHost struct {
-	ceph      bool          // shared inventory, local export state
-	down      bool          // operations fail
-	hung      bool          // operations are never answered
-	loseReply bool          // the next create runs, then the host goes down before answering
-	slowList  time.Duration // how long list takes to answer
+	ceph      bool                     // shared inventory, local export state
+	down      bool                     // operations fail
+	hung      bool                     // operations are never answered
+	loseReply bool                     // the next create runs, then the host goes down before answering
+	delay     map[string]time.Duration // agent service time by command
+	slowList  time.Duration            // how long list takes to answer
 	vols      map[string]*fakeVol
 }
 
@@ -121,6 +122,7 @@ func opObject(name, phase string, op *fakeOp) *unstructured.Unstructured {
 func (f *fakeStorage) run(host string, args []string) *fakeOp {
 	op := &fakeOp{host: host, phase: phaseDone}
 	h := f.hosts[host]
+	op.delay = h.delay[args[0]]
 	if args[0] == "attach" || args[0] == "detach" {
 		f.exports = append(f.exports, host+":"+strings.Join(args, " "))
 	}
@@ -145,17 +147,29 @@ func (f *fakeStorage) run(host string, args []string) *fakeOp {
 			op.output = "attached"
 		}
 	case "list":
-		op.delay = h.slowList
+		if h.slowList != 0 {
+			op.delay = h.slowList
+		}
 		rows := []vol{}
 		backend := "zfs"
 		if h.ceph {
 			backend = "ceph"
 		}
+		count := 0
 		for id, v := range h.vols {
+			if v.state != stateMigrated {
+				count++
+			}
+			if args[1] == "--id" && id != args[2] || args[1] == "--claim" && v.name != args[2] {
+				continue
+			}
 			rows = append(rows, vol{ID: id, Name: v.name, State: v.state, Host: v.host, Environment: v.environment, Size: defaultSize, Backend: backend})
 		}
 		b, _ := json.Marshal(rows)
 		op.output = string(b)
+		if args[1] == "--claim" {
+			op.output = fmt.Sprintf("%d\n%s", count, b)
+		}
 	case "create":
 		name := args[slices.Index(args, "--name")+1]
 		for _, v := range h.vols {

@@ -27,8 +27,7 @@ func (a *agent) runAttachment(ctx context.Context, cmd *exec.Cmd, o *unstructure
 	}
 	localDetach := a.incus != nil && args[0] == "csi-detach" && args[2] == a.incus.node.hostnqn
 	if localDetach {
-		a.incus.mu.Lock()
-		defer a.incus.mu.Unlock()
+		defer a.incus.mu.lock(args[1])()
 	}
 	return runLocked(cmd, uid+" "+name, func() (string, error) {
 		decision, err := a.attachmentDecision(ctx, name, uid, args[0], args[2])
@@ -80,8 +79,7 @@ func (a *agent) present(ctx context.Context, name, uid string) (bool, error) {
 
 func (a *agent) runReconcileAttachment(ctx context.Context, cmd *exec.Cmd, uid, id, name string) error {
 	if a.incus != nil {
-		a.incus.mu.Lock()
-		defer a.incus.mu.Unlock()
+		defer a.incus.mu.lock(id)()
 	}
 	_, err := runLocked(cmd, uid, func() (string, error) {
 		active, err := a.present(ctx, name, uid)

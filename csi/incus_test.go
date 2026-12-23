@@ -101,7 +101,7 @@ func TestLegacyDetachProbesMetadataBeforeSelectingPool(t *testing.T) {
 				pool, _, _ = unstructured.NestedString(o.Object, "spec", "pool")
 				args, _, _ := unstructured.NestedStringSlice(o.Object, "spec", "args")
 				operation = strings.Join(args, " ")
-				if operation != "locate-zfs-attachment vol-ab nqn.host" && operation != "list --json" {
+				if operation != "locate-zfs-attachment vol-ab nqn.host" && operation != "list --id vol-ab --json" {
 					t.Fatalf("unexpected route probe %v", args)
 				}
 				o.SetName("operation")
@@ -112,7 +112,7 @@ func TestLegacyDetachProbesMetadataBeforeSelectingPool(t *testing.T) {
 				if output == "ceph-attached" {
 					output = "ceph"
 				}
-				if operation == "list --json" {
+				if operation == "list --id vol-ab --json" {
 					output = "[]"
 					if tc.responses[pool] == "ceph-attached" {
 						output = `[{"id":"vol-ab","host":"nqn.host","state":"in-use"}]`

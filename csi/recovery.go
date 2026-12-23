@@ -21,16 +21,34 @@ import (
 
 // Use the same flock as volctl. Never wait on another agent operation while
 // holding it: those commands also need the lock.
-func (a *agent) lockHost() (*os.File, error) {
+func (a *agent) lockVolume(id string) (func(), error) {
+	if !incusVolumeID.MatchString(id) {
+		return nil, fmt.Errorf("invalid volume id")
+	}
 	path := a.lockPath
 	if path == "" {
 		path = "/var/lock/volctl.lock"
 	}
+	// Share the maintenance barrier; the exclusive lock is keyed by the
+	// host-global NQN, never by pool or project.
+	gate, err := tryLock(path, syscall.LOCK_SH)
+	if err != nil {
+		return nil, err
+	}
+	volume, err := tryLock(path+"."+id, syscall.LOCK_EX)
+	if err != nil {
+		gate.Close()
+		return nil, err
+	}
+	return func() { volume.Close(); gate.Close() }, nil
+}
+
+func tryLock(path string, mode int) (*os.File, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
 		return nil, err
 	}
-	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err = syscall.Flock(int(f.Fd()), mode|syscall.LOCK_NB); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("host storage busy: %w", err)
 	}
@@ -239,8 +257,7 @@ func (a *agent) reconcileLegacy(ctx context.Context) error {
 
 func (a *agent) recoverLegacy(ctx context.Context, id, pool string) error {
 	s := a.incus
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.mu.lock(id)()
 	check := func() (string, error) {
 		keep, err := a.persistentVolumes(ctx)
 		if err != nil || keep[id] {
@@ -265,11 +282,11 @@ func (a *agent) recoverLegacy(ctx context.Context, id, pool string) error {
 		_, err := runLocked(a.hostCommand(ctx, pool, "csi-retire-legacy", id), "legacy", check)
 		return err
 	}
-	f, err := a.lockHost()
+	release, err := a.lockVolume(id)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer release()
 	_, err = check()
 	return err
 }

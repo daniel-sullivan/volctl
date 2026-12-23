@@ -16,7 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
+
 	"time"
 
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
@@ -37,7 +37,8 @@ type incusService struct {
 	backends                                      []incusBackend
 	ops                                           *opClient
 	node                                          *node
-	mu                                            sync.Mutex
+	mu                                            keyedLocks
+	devices                                       keyedLocks // Incus device add/remove rewrites the guest config
 	testOps                                       *attachmentOps
 	agent                                         *agent
 }
@@ -75,7 +76,7 @@ func (s *incusService) volumePool(ctx context.Context, r incusRequest) (incusBac
 		if !b.matches(r) {
 			continue
 		}
-		out, err := s.ops.run(ctx, b.host, b.pool, "list", "--json")
+		out, err := s.ops.run(ctx, b.host, b.pool, "list", "--id", r.Volume, "--json")
 		if err != nil {
 			return incusBackend{}, fmt.Errorf("list pool: %w", err)
 		}
@@ -114,7 +115,7 @@ func (s *incusService) detachPool(ctx context.Context, r incusRequest) (incusReq
 		}
 		switch strings.TrimSpace(string(out)) {
 		case "ceph":
-			out, err := s.ops.run(ctx, backend.host, pool, "list", "--json")
+			out, err := s.ops.run(ctx, backend.host, pool, "list", "--id", r.Volume, "--json")
 			if err != nil {
 				return r, fmt.Errorf("list Ceph pool %q: %w", pool, err)
 			}
@@ -333,6 +334,11 @@ func (s *incusService) attachmentOps() attachmentOps {
 	}
 }
 
+func (s *incusService) changeDevice(ctx context.Context, o attachmentOps, r incusRequest, action string, options ...string) error {
+	defer s.devices.lock(r.Guest)()
+	return o.device(ctx, append([]string{"config", "device", action, r.Guest, "volctl-" + r.Volume}, options...)...)
+}
+
 // reconcileDevice removes only our stale device; an unknown source fails closed.
 func (s *incusService) reconcileDevice(ctx context.Context, r incusRequest, o attachmentOps) (bool, error) {
 	source, err := o.source(ctx, r)
@@ -353,7 +359,7 @@ func (s *incusService) reconcileDevice(ctx context.Context, r incusRequest, o at
 	if mounted {
 		return true, nil
 	}
-	if err := o.device(ctx, "config", "device", "remove", r.Guest, "volctl-"+r.Volume); err != nil {
+	if err := s.changeDevice(ctx, o, r, "remove"); err != nil {
 		return false, fmt.Errorf("remove stale device: %w", err)
 	}
 	return false, nil
@@ -370,14 +376,13 @@ func (s *incusService) attach(ctx context.Context, r incusRequest) (retErr error
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.mu.lock(r.Volume)()
 	if b.ceph {
-		f, err := s.agent.lockHost()
+		release, err := s.agent.lockVolume(r.Volume)
 		if err != nil {
 			return err
 		}
-		defer f.Close()
+		defer release()
 		if err := s.checkStage(r, b); err != nil {
 			return err
 		}
@@ -480,7 +485,7 @@ func (s *incusService) attach(ctx context.Context, r incusRequest) (retErr error
 	// can leave an Incus operation applying after an apparently absent lookup.
 	addCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	defer cancel()
-	err = o.device(addCtx, "config", "device", "add", r.Guest, "volctl-"+r.Volume, "disk", "source="+view, "path="+filepath.Join(s.guestRoot, r.Volume), "shift=false", "required=false")
+	err = s.changeDevice(addCtx, o, r, "add", "disk", "source="+view, "path="+filepath.Join(s.guestRoot, r.Volume), "shift=false", "required=false")
 	if err != nil {
 		lookupCtx, stop := context.WithTimeout(context.Background(), 15*time.Second)
 		defer stop()
@@ -497,8 +502,7 @@ func (s *incusService) detach(ctx context.Context, r incusRequest) error {
 	if err := s.validate(r); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.mu.lock(r.Volume)()
 	o := s.attachmentOps()
 	view, backing := s.view(r), filepath.Join(s.root, r.Volume)
 	source, err := o.source(ctx, r)
@@ -536,7 +540,7 @@ func (s *incusService) detach(ctx context.Context, r incusRequest) error {
 		if source != view {
 			return fmt.Errorf("device has another source")
 		}
-		if err := o.device(ctx, "config", "device", "remove", r.Guest, "volctl-"+r.Volume); err != nil {
+		if err := s.changeDevice(ctx, o, r, "remove"); err != nil {
 			return err
 		}
 	}
@@ -596,8 +600,6 @@ func (s *incusService) serveGuest(guest, dir string) {
 	}
 }
 func (s *incusService) reconcileGuest(ctx context.Context, guest string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	var instance struct{ Devices map[string]map[string]string }
 	if err := s.instance(ctx, guest, "", &instance); err != nil {
 		return err
@@ -616,7 +618,9 @@ func (s *incusService) reconcileDevices(ctx context.Context, guest string, devic
 			continue
 		}
 		r := incusRequest{Guest: guest, Volume: id}
+		unlock := s.mu.lock(id)
 		active, err := s.reconcileDevice(ctx, r, o)
+		unlock()
 		if err != nil {
 			return err
 		}

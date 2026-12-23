@@ -160,9 +160,23 @@ ttl_secs() { # 30m / 12h / 7d / 3600
 }
 
 init_root() {
-	zfs list -H "$VOLROOT" >/dev/null 2>&1 || zfs create -o mountpoint="$VOLROOT_MNT" "$VOLROOT" || die "cannot create $VOLROOT"
-	zfs list -H "$IMGROOT" >/dev/null 2>&1 || zfs create -o mountpoint=none "$IMGROOT" || die "cannot create $IMGROOT"
+	zfs list -H "$VOLROOT" >/dev/null 2>&1 || zfs create -o mountpoint="$VOLROOT_MNT" "$VOLROOT" || zfs list -H "$VOLROOT" >/dev/null || die "cannot create $VOLROOT"
+	zfs list -H "$IMGROOT" >/dev/null 2>&1 || zfs create -o mountpoint=none "$IMGROOT" || zfs list -H "$IMGROOT" >/dev/null || die "cannot create $IMGROOT"
 	touch "$VOLROOT_MNT/events.log"
+}
+
+# Lock order: shared maintenance barrier, optional claim, volume, configfs.
+# NQNs and mapper names are host-global even across pools and owners.
+lock_shared() {
+	exec 9>"$LOCK"; flock -s -w 30 9 || die "storage maintenance in progress"
+}
+lock_volume() {
+	case "$1" in vol-?*) ;; *) die "invalid volume";; esac
+	case "${1#vol-}" in *[!0-9a-f]*) die "invalid volume";; esac
+	exec 8>"$LOCK.$1"; flock -w 30 8 || die "volume $1 busy"
+}
+lock_maintenance() {
+	exec 9>"$LOCK"; flock -w 30 9 || die "another volctl is running"
 }
 
 # ---- nvmet --------------------------------------------------------------------------
@@ -196,7 +210,11 @@ nvmet_port_matches() {
 		[ "$(cat "$p/addr_traddr")" = "$PORT_ADDR" ] && [ "$(cat "$p/addr_trsvcid")" = "$PORT_SVC" ]
 }
 
-nvmet_up() {
+nvmet_up() (
+	exec 7>"$LOCK.configfs"; flock -w 30 7 || die "NVMe configuration busy"
+	nvmet_setup
+)
+nvmet_setup() {
 	[ -d /sys/module/nvmet_tcp ] || modprobe nvmet-tcp || die "nvmet-tcp not available"
 	mount | grep -q ' /sys/kernel/config ' || mount -t configfs none /sys/kernel/config || die "configfs"
 	local p=$NVMET/ports/$PORT_ID
@@ -241,7 +259,7 @@ nvmet_publish() { # vol host — idempotent
 	local v=$1 h=$2 dev mapper opened= exported=
 	check_volume_environment "$v"
 	allow_host "$h"
-	nvmet_up
+	nvmet_up || die "cannot initialize NVMe listener"
 	nvmet_other_port "$v" && die "volume exported on another port"
 	local acl s=$NVMET/subsystems/$(nqn "$v")
 	if [ -d "$s" ]; then
@@ -284,10 +302,18 @@ nvmet_publish_device() { # shared export path: vol host block-device
 	else
 		[ "$(cat "$s/namespaces/1/device_path")" = "$dev" ] || return 1
 	fi
+	nvmet_link "$v" "$s" "$h"
+}
+
+# Only port links and the initiator directory are shared. Namespace 1
+# belongs to this volume alone; never hold this lock for device I/O.
+nvmet_link() (
+	local v=$1 s=$2 h=$3
+	exec 7>"$LOCK.configfs"; flock -w 30 7 || return 1
 	[ -d "$NVMET/hosts/$h" ] || mkdir "$NVMET/hosts/$h" || return 1
 	[ -L "$s/allowed_hosts/$h" ] || ln -s "$NVMET/hosts/$h" "$s/allowed_hosts/" || return 1
 	[ -L "$NVMET/ports/$PORT_ID/subsystems/$(nqn "$v")" ] || ln -s "$s" "$NVMET/ports/$PORT_ID/subsystems/" || return 1
-}
+)
 
 nvmet_unpublish() { # vol — idempotent; unlinking from the port tears down live controllers
 	local v=$1 s=$NVMET/subsystems/$(nqn "$1") h
@@ -298,6 +324,17 @@ nvmet_unpublish() { # vol — idempotent; unlinking from the port tears down liv
 	if published "$v" && ! nvmet_port_matches; then
 		echo "volctl: refusing to unpublish from mismatched NVMe port ID $PORT_ID" >&2; return 1
 	fi
+	nvmet_unlink "$v" "$s" || return 1
+	if [ -d "$s/namespaces/1" ]; then
+		echo 0 > "$s/namespaces/1/enable" && rmdir "$s/namespaces/1" || return 1
+	fi
+	rmdir "$s" || return 1
+	return 0
+}
+
+nvmet_unlink() (
+	local v=$1 s=$2 h
+	exec 7>"$LOCK.configfs"; flock -w 30 7 || return 1
 	rm -f "$NVMET/ports/$PORT_ID/subsystems/$(nqn "$v")" || return 1
 	for h in "$s"/allowed_hosts/*; do
 		if [ -L "$h" ]; then
@@ -306,12 +343,7 @@ nvmet_unpublish() { # vol — idempotent; unlinking from the port tears down liv
 			rmdir "$NVMET/hosts/$(basename "$h")" 2>/dev/null || :
 		fi
 	done
-	if [ -d "$s/namespaces/1" ]; then
-		echo 0 > "$s/namespaces/1/enable" && rmdir "$s/namespaces/1" || return 1
-	fi
-	rmdir "$s" || return 1
-	return 0
-}
+)
 
 published() { [ -L "$NVMET/ports/$PORT_ID/subsystems/$(nqn "$1")" ]; }
 
@@ -353,15 +385,16 @@ cmd_create() {
 	SIZE=$1; shift 2>/dev/null; [ -n "$SIZE" ] || die "usage: create SIZE [opts]"
 	local REQUEST_ENV= v raw dev
 	parse_opts "$@"; require_environment "$REQUEST_ENV"; init_root
-	# Check under the host lock, including retries that raced a previous create.
+	# Hold the claim until the final stamp, even if the RPC has timed out.
 	case "$NAME" in pvc-*)
-		local rows
-		rows=$(vol_rows) || die "cannot list volumes"
-		if printf '%s\n' "$rows" | awk -F'|' -v claim="$NAME" '$10==claim {found=1} END {exit !found}'; then
-			die "claim already exists; refresh the inventory"
-		fi ;;
+		local sum match
+		sum=$(printf '%s/%s' "$OWNER" "$NAME" | sha256sum) || die "cannot key claim"
+		exec 6>"$LOCK.claim.${sum%% *}"; flock -w 30 6 || die "claim busy"
+		match=$(claim_index "$NAME") || die "cannot check claim"
+		[ "${match#* }" = "$match" ] || die "claim already exists; refresh the inventory" ;;
 	esac
 	v=$(newid)
+	lock_volume "$v"
 	if [ -n "$ENVIRONMENT" ]; then
 		volume_crypto_check || die "encryption key unavailable"
 		SIZE=$(numfmt --from=iec -- "$SIZE") || die "invalid volume size"
@@ -469,17 +502,40 @@ age() { # seconds -> 5s/12m/3h/4d
 }
 
 # state as shown: in-use | available | orphaned (never/no longer attached delete-on-detach) | expired
-vol_rows() { # vol|size|used|class|state|host|lifecycle|created|expires|name|origin|environment
-	local t rows; t=$(now)
+volume_root() {
 	# A fresh pool has no volumes dataset until its first create. Distinguish
 	# that case from a missing pool or a failed volume inventory.
 	local root
 	if ! root=$(LC_ALL=C zfs list -H -o name "$VOLROOT" 2>&1); then
 		if [ "$root" = "cannot open '$VOLROOT': dataset does not exist" ] &&
-			zfs list -H -o name "$POOL" >/dev/null; then return 0; fi
+			zfs list -H -o name "$POOL" >/dev/null; then return 2; fi
 		echo "$root" >&2; return 1
 	fi
-	rows=$(zfs list -H -p -t volume -r -d 1 -o name,volsize,used,$P:class,$P:state,$P:host,$P:lifecycle,$P:created,$P:expires,$P:name,$P:origin,$P:environment,$P:owner "$VOLROOT") || return 1
+}
+
+# ZFS claim names are user properties, not dataset names. Read only the
+# placement columns; return the live count followed by matching IDs.
+claim_index() {
+	local rows
+	volume_root || { [ $? = 2 ] || return 1; echo 0; return; }
+	rows=$(zfs list -H -t volume -r -d 1 -o name,$P:owner,$P:state,$P:name "$VOLROOT") || return 1
+	printf '%s\n' "$rows" | awk -F '\t' -v owner="$OWNER" -v name="$1" '
+		$2 == owner { if ($3 != "migrated") n++; if ($4 == name) {sub(/^.*\//,"",$1); ids=ids " " $1} }
+		END { print n+0 ids }'
+}
+
+vol_rows() { # vol|size|used|class|state|host|lifecycle|created|expires|name|origin|environment
+	local t rows columns; t=$(now)
+	columns=name,volsize,used,$P:class,$P:state,$P:host,$P:lifecycle,$P:created,$P:expires,$P:name,$P:origin,$P:environment,$P:owner
+	if [ -n "${1:-}" ]; then
+		if ! rows=$(LC_ALL=C zfs list -H -p -t volume -o "$columns" "$VOLROOT/$1" 2>&1); then
+			[ "$rows" = "cannot open '$VOLROOT/$1': dataset does not exist" ] && zfs list -H -o name "$POOL" >/dev/null && return 0
+			echo "$rows" >&2; return 1
+		fi
+	else
+		volume_root || { [ $? = 2 ]; return; }
+		rows=$(zfs list -H -p -t volume -r -d 1 -o "$columns" "$VOLROOT") || return 1
+	fi
 	[ -n "$rows" ] || return 0
 	printf '%s\n' "$rows" | tr '\t' '|' |
 	while IFS='|' read -r name size used class state host lc created expires tag origin env owner; do
@@ -504,7 +560,17 @@ jnum() { case $1 in ''|*[!0-9]*) echo null;; *) echo "$1";; esac; }
 hsize() { awk -v b="$1" 'BEGIN{split("B K M G T",u," "); i=1; while(b>=1024&&i<5){b/=1024;i++} printf (b<10&&i>1)?"%.1f%s":"%.0f%s", b, u[i]}'; }
 
 cmd_list() {
-	local rows; rows=$(vol_rows) || die "cannot list volumes"
+	local rows index id
+	case "$1" in
+		--id) lock_shared; lock_volume "$2"; rows=$(vol_rows "$2") || die "cannot inspect volume"; shift 2 ;;
+		--claim)
+			index=$(claim_index "$2") || die "cannot inspect claims"; shift 2
+			printf '%s\n' "${index%% *}"
+			rows=$(for id in $index; do
+				case "$id" in vol-*) (lock_shared; lock_volume "$id"; vol_rows "$id") || exit 1 ;; esac
+			done) || die "cannot inspect claim" ;;
+		*) rows=$(vol_rows) || die "cannot list volumes" ;;
+	esac
 	parse_opts "$@"; local t; t=$(now)
 	if [ -n "$JSON" ]; then
 		echo "["; local first=1
@@ -691,7 +757,7 @@ held_anywhere() { # VOL: attached in any of this host's pools (subsystems are pe
 
 cmd_reconcile() {
 	local rows; rows=$(vol_rows) || die "cannot list volumes"
-	nvmet_up
+	nvmet_up || die "cannot initialize NVMe listener"
 	local failed=0
 	printf '%s\n' "$rows" | sed '/^$/d' | (
 	while IFS='|' read -r v size used class state host lc created expires tag origin env; do
@@ -793,8 +859,10 @@ if [ -n "$CEPH_SCOPE" ]; then
 fi
 case "$cmd" in
 	list|images|show|events|send|backup|snaps|check-environment) ;;   # read-only: no lock
-	create|clone|attach|detach|delete|snapshot|image-create|reap|reconcile|retire|adopt|recv|restore|resize|unsnap|check-received)
-		exec 9>"$LOCK"; flock -w 30 9 || die "another volctl is running" ;;
+	create) lock_shared ;;
+	attach|detach|delete|snapshot|retire|adopt|recv|resize|unsnap|check-received)
+		lock_shared; lock_volume "$1" ;;
+	clone|image-create|restore|reap|reconcile) lock_maintenance ;;
 	""|-h|--help|help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
 	*) die "unknown command '$cmd' (try volctl help)" ;;
 esac

@@ -154,8 +154,23 @@ func TestControllerCrash(t *testing.T) {
 			}
 			var current *storagev1.VolumeAttachment
 			dc.PrependReactor("get", "volumeattachments", func(action ktesting.Action) (bool, runtime.Object, error) {
-				if err := exec.CommandContext(ctx, "flock", "-n", filepath.Join(dir, "lock"), "true").Run(); err == nil {
+				if err := exec.CommandContext(ctx, "flock", "-n", filepath.Join(dir, "lock.vol-ab"), "true").Run(); err == nil {
 					t.Fatal("attachment read outside lock")
+				}
+				// A concurrent stage/recovery uses the same lock across pools
+				// and owners. It can proceed on any other subsystem.
+				other := agent{lockPath: filepath.Join(dir, "lock")}
+				if release, err := other.lockVolume("vol-ab"); err == nil {
+					release()
+					t.Fatal("same-volume stage interleaved with attachment check")
+				}
+				release, err := other.lockVolume("vol-cd")
+				if err != nil {
+					t.Fatalf("unrelated volume blocked: %v", err)
+				}
+				release()
+				if exec.CommandContext(ctx, "flock", "-n", other.lockPath, "true").Run() == nil {
+					t.Fatal("pool sweep raced attachment")
 				}
 				if current == nil {
 					return false, nil, nil

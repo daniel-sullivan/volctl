@@ -10,6 +10,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -25,6 +26,7 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
 )
@@ -58,17 +60,19 @@ func runAgent(ctx context.Context, a *agent) error {
 		return fmt.Errorf("stream listener: %w", err)
 	}
 	go a.accept(ln)
+	// A watch can stay open across a partition, and a busy export may need
+	// more than one pass. Don't block acknowledgments on host cleanup.
+	go wait.UntilWithContext(ctx, func(ctx context.Context) {
+		if err := a.reconcileCephAttachments(ctx); err != nil {
+			log.Printf("reconcile Ceph attachments: %v", err)
+		}
+	}, 15*time.Second)
 	sel := hostLabel + "=" + a.host
 	res := a.dc.Resource(opGVR)
 	for {
 		list, err := res.List(ctx, metav1.ListOptions{LabelSelector: sel})
 		if err != nil {
 			log.Printf("list operations: %v", err)
-			time.Sleep(5 * time.Second)
-			continue
-		}
-		if err := a.reconcileCephAttachments(ctx); err != nil {
-			log.Printf("reconcile Ceph attachments: %v", err)
 			time.Sleep(5 * time.Second)
 			continue
 		}
@@ -93,7 +97,7 @@ func runAgent(ctx context.Context, a *agent) error {
 	}
 }
 
-// reconcileCephAttachments removes obsolete exports before accepting new work.
+// reconcileCephAttachments removes exports whose generation is gone.
 // Each host command takes its flock and verifies the attachment once more.
 func (a *agent) reconcileCephAttachments(ctx context.Context) error {
 	dir := a.attachmentDir
@@ -108,24 +112,19 @@ func (a *agent) reconcileCephAttachments(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	vas := a.dc.Resource(storagev1.SchemeGroupVersion.WithResource("volumeattachments"))
-	list, err := vas.List(ctx, metav1.ListOptions{})
+	active, err := a.listAttachments(ctx)
 	if err != nil {
 		return err
 	}
-	active := map[string]bool{}
-	for _, va := range list.Items {
-		if va.GetAnnotations()[servingHostAnnotation] == a.host {
-			active[string(va.GetUID())] = true
-		}
-	}
+	var failures []error
 	for _, pool := range pools {
 		if !pool.IsDir() || !argOK.MatchString(pool.Name()) {
 			continue
 		}
 		files, err := os.ReadDir(filepath.Join(base, pool.Name()))
 		if err != nil {
-			return err
+			failures = append(failures, err)
+			continue
 		}
 		for _, file := range files {
 			id := file.Name()
@@ -133,25 +132,49 @@ func (a *agent) reconcileCephAttachments(ctx context.Context) error {
 				continue
 			}
 			data, err := os.ReadFile(filepath.Join(base, pool.Name(), id))
+			if os.IsNotExist(err) {
+				continue
+			} // concurrent detach
 			if err != nil {
-				return err
+				failures = append(failures, err)
+				continue
 			}
 			f := strings.Fields(string(data))
 			if len(f) != 2 || !argOK.MatchString(f[0]) || !argOK.MatchString(f[1]) {
-				return fmt.Errorf("invalid attachment record %s", id)
+				failures = append(failures, fmt.Errorf("invalid attachment record %s", id))
+				continue
 			}
 			if active[f[0]] {
 				continue
 			}
-			// Recheck while the host holds the same lock used by attach.
-			cmd := exec.CommandContext(ctx, a.volctl[0], append(append([]string{}, a.volctl[1:]...), "csi-reconcile-attachment", id, f[0], f[1])...)
-			cmd.Env = append(os.Environ(), "VOLCTL_SELECT="+pool.Name(), "VOLCTL_OWNER="+a.owner, "VOLCTL_ENVIRONMENT="+a.environment)
+			cmd := a.hostCommand(ctx, pool.Name(), "csi-reconcile-attachment", id, f[0], f[1])
 			if err := a.runReconcileAttachment(ctx, cmd, f[0]); err != nil {
-				return fmt.Errorf("%s: %w", id, err)
+				failures = append(failures, fmt.Errorf("%s: %w", id, err))
 			}
 		}
 	}
-	return nil
+	return errors.Join(failures...)
+}
+
+func (a *agent) listAttachments(ctx context.Context) (map[string]bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	list, err := a.dc.Resource(storagev1.SchemeGroupVersion.WithResource("volumeattachments")).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	// UIDs are unique. Single-server pools don't set a serving host.
+	active := make(map[string]bool, len(list.Items))
+	for _, va := range list.Items {
+		active[string(va.GetUID())] = true
+	}
+	return active, nil
+}
+
+func (a *agent) hostCommand(ctx context.Context, pool string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, a.volctl[0], append(append([]string{}, a.volctl[1:]...), args...)...)
+	cmd.Env = append(os.Environ(), "VOLCTL_SELECT="+pool, "VOLCTL_OWNER="+a.owner, "VOLCTL_ENVIRONMENT="+a.environment)
+	return cmd
 }
 
 // consider starts a new operation; at startup it also fails ones a previous agent left running.
@@ -267,8 +290,7 @@ func (a *agent) execute(ctx context.Context, o *unstructured.Unstructured) {
 		// This exact metadata operation checks scope in the helper without
 		// initializing Ceph. check-environment would open the other pool.
 		if args[0] != "locate-zfs-attachment" {
-			check := exec.CommandContext(ctx, a.volctl[0], append(append([]string{}, a.volctl[1:]...), "check-environment", a.environment)...)
-			check.Env = append(os.Environ(), "VOLCTL_SELECT="+pool, "VOLCTL_OWNER="+a.owner, "VOLCTL_ENVIRONMENT="+a.environment)
+			check := a.hostCommand(ctx, pool, "check-environment", a.environment)
 			if out, err := check.CombinedOutput(); err != nil {
 				a.finish(ctx, o, "", fmt.Errorf("environment check: %s: %w", strings.TrimSpace(string(out)), err), 0)
 				return
@@ -279,8 +301,7 @@ func (a *agent) execute(ctx context.Context, o *unstructured.Unstructured) {
 	if guarded {
 		args[0] = "csi-" + args[0]
 	}
-	cmd := exec.CommandContext(ctx, a.volctl[0], append(append([]string{}, a.volctl[1:]...), args...)...)
-	cmd.Env = append(os.Environ(), "VOLCTL_SELECT="+pool, "VOLCTL_OWNER="+a.owner, "VOLCTL_ENVIRONMENT="+a.environment)
+	cmd := a.hostCommand(ctx, pool, args...)
 	if guarded {
 		out, err := a.runAttachment(ctx, cmd, o, args)
 		a.finish(ctx, o, out, err, 0)

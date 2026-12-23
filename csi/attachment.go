@@ -22,6 +22,24 @@ func (a *agent) runAttachment(ctx context.Context, cmd *exec.Cmd, o *unstructure
 	if name == "" || uid == "" || len(args) != 3 {
 		return "", fmt.Errorf("missing attachment generation or node identity")
 	}
+	return runLocked(cmd, uid, func() (string, error) { return a.attachmentDecision(ctx, name, uid, args[0], args[2]) })
+}
+
+func (a *agent) runReconcileAttachment(ctx context.Context, cmd *exec.Cmd, uid string) error {
+	_, err := runLocked(cmd, uid, func() (string, error) {
+		active, err := a.listAttachments(ctx)
+		if err != nil {
+			return "", err
+		}
+		if active[uid] {
+			return "skip", nil
+		}
+		return "run", nil
+	})
+	return err
+}
+
+func runLocked(cmd *exec.Cmd, uid string, check func() (string, error)) (string, error) {
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	in, err := cmd.StdinPipe()
@@ -44,7 +62,7 @@ func (a *agent) runAttachment(ctx context.Context, cmd *exec.Cmd, o *unstructure
 		cmd.Wait()
 		return "", fmt.Errorf("host did not confirm attachment lock: %s", stderr.String())
 	}
-	decision, checkErr := a.attachmentDecision(ctx, name, uid, args[0], args[2])
+	decision, checkErr := check()
 	if checkErr == nil {
 		_, checkErr = fmt.Fprintln(in, decision, uid)
 	}
@@ -58,48 +76,6 @@ func (a *agent) runAttachment(ctx context.Context, cmd *exec.Cmd, o *unstructure
 		return "", readErr
 	}
 	return string(result), cmdErr(err, &stderr)
-}
-
-func (a *agent) runReconcileAttachment(ctx context.Context, cmd *exec.Cmd, uid string) error {
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	in, err := cmd.StdinPipe()
-	if err != nil {
-		return err
-	}
-	out, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	if err = cmd.Start(); err != nil {
-		return err
-	}
-	reader := bufio.NewReader(out)
-	line, err := reader.ReadString('\n')
-	if err == nil && line == "locked\n" {
-		list, e := a.dc.Resource(storagev1.SchemeGroupVersion.WithResource("volumeattachments")).List(ctx, metav1.ListOptions{})
-		if e != nil {
-			err = e
-		} else {
-			decision := "run"
-			for _, va := range list.Items {
-				if string(va.GetUID()) == uid && va.GetAnnotations()[servingHostAnnotation] == a.host {
-					decision = "skip"
-					break
-				}
-			}
-			_, err = fmt.Fprintln(in, decision, uid)
-		}
-	} else if err == nil {
-		err = fmt.Errorf("host did not confirm lock")
-	}
-	in.Close()
-	_, _ = io.Copy(io.Discard, reader)
-	waitErr := cmd.Wait()
-	if err != nil {
-		return err
-	}
-	return cmdErr(waitErr, &stderr)
 }
 
 func (a *agent) attachmentDecision(ctx context.Context, name, uid, command, node string) (string, error) {

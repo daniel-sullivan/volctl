@@ -719,6 +719,22 @@ cmd_reconcile() {
 # ---- main ---------------------------------------------------------------------------
 nvmet_select_port
 cmd=$1; shift 2>/dev/null
+# CSI operations wait for a live VolumeAttachment check by the agent after
+# flock, before either backend mutates the export. EOF aborts the command.
+guarded=
+case "$cmd" in
+	csi-attach|csi-detach) guarded=yes; cmd=${cmd#csi-} ;;
+esac
+check_attachment() {
+	[ -n "$guarded" ] || return 0
+	echo locked
+	IFS= read -r decision || die "attachment check interrupted"
+	case "$decision" in
+		run) return 0 ;;
+		skip) exit 0 ;;
+		*) die "invalid attachment decision" ;;
+	esac
+}
 # Legacy CSI handles carry no pool. Query metadata without loading Ceph.
 if [ "$cmd" = locate-zfs-attachment ]; then
 	[ -n "$VOLCTL_SELECT" ] && [ "$#" = 2 ] || die "pool, volume and initiator required"
@@ -782,6 +798,7 @@ case "$cmd" in
 	""|-h|--help|help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
 	*) die "unknown command '$cmd' (try volctl help)" ;;
 esac
+check_attachment
 case "$cmd" in
 	image-create) cmd_image_create "$@" ;;
 	check-environment) cmd_check_environment "$@" ;;

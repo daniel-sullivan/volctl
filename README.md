@@ -220,6 +220,18 @@ unprivileged guest gets an idmapped filesystem, not a key or raw device. The
 controller records the serving host in Kubernetes VolumeAttachment metadata;
 unpublishing removes the export and closes the mapping on that host.
 
+For both ZFS and Ceph, give each agent permission to `get`
+`volumeattachments` in `storage.k8s.io`. CSI attach and detach operations carry
+the attachment name and UID in annotations. Under the host lock the agent
+checks that Kubernetes still has that generation and that its deletion state
+matches the request. A late detach cannot remove a replacement export even
+when the new attachment has the same name and initiator NQN.
+
+Upgrade the host scripts (`volctl` and `volctl-ceph`) and agent permissions
+first, then the host agent binary and controller image. Updated agents reject
+old operations without a generation; the new controller retries with it.
+The standalone `volctl attach` and `volctl detach` commands are unchanged.
+
 On a credentialed target, `volctl snapshot VOL SNAP` creates an RBD snapshot.
 `volctl backup VOL SNAP` streams a versioned backup containing the LUKS header
 and ciphertext. `volctl restore < backup` verifies the image with the destination

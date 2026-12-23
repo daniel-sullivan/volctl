@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
@@ -191,7 +192,7 @@ func (c *controller) attachment(ctx context.Context, id, node string, publish bo
 		// (lost reply). Hold that reservation through deletion until the
 		// attacher sees successful detach and removes its finalizer.
 		reserved := va.Status.Attached || va.Annotations[servingHostAnnotation] != ""
-		if owner != node && (!reserved || (!publish && owner != "")) {
+		if owner != node && (publish && !reserved || !publish && va.DeletionTimestamp == nil) {
 			continue
 		}
 		pv, err := c.kube.CoreV1().PersistentVolumes().Get(ctx, *va.Spec.Source.PersistentVolumeName, metav1.GetOptions{})
@@ -201,10 +202,30 @@ func (c *controller) attachment(ctx context.Context, id, node string, publish bo
 		if pv.Spec.CSI == nil || pv.Spec.CSI.Driver != driverName || pv.Spec.CSI.VolumeHandle != id {
 			continue
 		}
+		if !publish && owner != node && node != "" {
+			// The attacher prefers a re-registered CSINode to its saved ID.
+			// Resolve that name, but only ever send the original ID to the host.
+			current, err := c.kube.StorageV1().CSINodes().Get(ctx, va.Spec.NodeName, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			matches := false
+			for _, d := range current.Spec.Drivers {
+				if d.Name == driverName && d.NodeID == node {
+					matches = true
+				}
+			}
+			if !matches {
+				continue
+			}
+		}
 		if owner == "" {
 			return nil, fmt.Errorf("attachment %s for %s has no CSI node ID", va.Name, id)
 		}
-		if owner != node {
+		if publish && owner != node {
 			return nil, fmt.Errorf("%s is attached to %s (serving host %s)", id, owner, va.Annotations[servingHostAnnotation])
 		}
 		if found != nil {
@@ -430,11 +451,11 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 	if l.v.Backend != "ceph" && l.v.Host != "" && l.v.Host != node {
 		return nil, status.Errorf(codes.FailedPrecondition, "%s is attached to %s", id, l.v.Host)
 	}
+	va, err := c.attachment(ctx, id, node, true)
+	if err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "find attachment: %v", err)
+	}
 	if l.v.Backend == "ceph" && len(c.servers[l.b.name]) > 1 {
-		va, err := c.attachment(ctx, id, node, true)
-		if err != nil {
-			return nil, status.Errorf(codes.FailedPrecondition, "find attachment: %v", err)
-		}
 		host, err := c.saveServingHost(ctx, va, node)
 		if err != nil {
 			return nil, status.Errorf(codes.FailedPrecondition, "record serving host: %v", err)
@@ -445,7 +466,7 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 		}
 		l.b = b
 	}
-	nqn, err := l.b.run("attach", id, node)
+	nqn, err := l.b.ops.runOperation(ctx, l.b.node, l.b.name, va, "attach", id, node)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -467,40 +488,35 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 	if l == nil {
 		return &csi.ControllerUnpublishVolumeResponse{}, nil
 	}
-	if l.v.Backend != "ceph" && l.v.Host != "" && node != "" && l.v.Host != node {
+	va, err := c.attachment(ctx, id, node, false)
+	if err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "find attachment: %v", err)
+	}
+	if va == nil {
 		return &csi.ControllerUnpublishVolumeResponse{}, nil
 	}
-	args := []string{"detach", id}
-	if node != "" {
-		args = append(args, node)
+	node = va.Annotations[attachmentNodeID]
+	if va.DeletionTimestamp == nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "attachment %s is not deleting", va.Name)
 	}
-	if l.v.Backend == "ceph" {
-		// Recheck the attachment under the physical target's lock, not only
-		// against this controller's earlier scan.
-		if node == "" {
-			return nil, status.Error(codes.FailedPrecondition, "Ceph detach requires node identity")
-		}
-		if len(c.servers[l.b.name]) > 1 {
-			va, err := c.attachment(ctx, id, node, false)
-			if err != nil {
-				return nil, status.Errorf(codes.FailedPrecondition, "find attachment: %v", err)
-			}
-			if va == nil || (!va.Status.Attached && va.Annotations[servingHostAnnotation] == "") {
-				// A publish that never reserved a host never sent an attach.
+	if l.v.Backend != "ceph" && l.v.Host != "" && l.v.Host != node {
+		return &csi.ControllerUnpublishVolumeResponse{}, nil
+	}
+	if l.v.Backend == "ceph" && len(c.servers[l.b.name]) > 1 {
+		host := va.Annotations[servingHostAnnotation]
+		if host == "" {
+			if !va.Status.Attached {
 				return &csi.ControllerUnpublishVolumeResponse{}, nil
 			}
-			host := va.Annotations[servingHostAnnotation]
-			if host == "" {
-				return nil, status.Errorf(codes.FailedPrecondition, "missing serving host for %s on %s", id, node)
-			}
-			b := c.servers[l.b.name][host]
-			if b == nil {
-				return nil, status.Errorf(codes.FailedPrecondition, "no agent %s for pool %s", host, l.b.name)
-			}
-			l.b = b
+			return nil, status.Errorf(codes.FailedPrecondition, "missing serving host for %s on %s", id, node)
 		}
+		b := c.servers[l.b.name][host]
+		if b == nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "no agent %s for pool %s", host, l.b.name)
+		}
+		l.b = b
 	}
-	if _, err := l.b.run(args...); err != nil {
+	if _, err := l.b.ops.runOperation(ctx, l.b.node, l.b.name, va, "detach", id, node); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	return &csi.ControllerUnpublishVolumeResponse{}, nil

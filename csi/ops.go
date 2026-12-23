@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -22,12 +23,14 @@ import (
 var opGVR = schema.GroupVersionResource{Group: "volctl.yatabe.network", Version: "v1alpha1", Resource: "volctloperations"}
 
 const (
-	hostLabel     = "volctl.yatabe.network/host"
-	phaseRunning  = "Running"
-	phaseDone     = "Succeeded"
-	phaseFailed   = "Failed"
-	streamPort    = "4421"
-	opDefaultWait = 2 * time.Minute
+	hostLabel      = "volctl.yatabe.network/host"
+	attachmentName = "volctl.io/attachment-name"
+	attachmentUID  = "volctl.io/attachment-uid"
+	phaseRunning   = "Running"
+	phaseDone      = "Succeeded"
+	phaseFailed    = "Failed"
+	streamPort     = "4421"
+	opDefaultWait  = 2 * time.Minute
 )
 
 // stream describes the data half of a transfer: a recv op accepts one connection carrying
@@ -46,6 +49,10 @@ type opResult struct {
 }
 
 func (c *opClient) create(ctx context.Context, host, pool string, args []string, st *stream) (string, error) {
+	return c.submit(ctx, host, pool, args, st, nil)
+}
+
+func (c *opClient) submit(ctx context.Context, host, pool string, args []string, st *stream, va *storagev1.VolumeAttachment) (string, error) {
 	for _, a := range args {
 		if !argOK.MatchString(a) {
 			return "", fmt.Errorf("refusing volctl argument %q", a)
@@ -67,6 +74,12 @@ func (c *opClient) create(ctx context.Context, host, pool string, args []string,
 		},
 		"spec": spec,
 	}}
+	if va != nil {
+		if va.Name == "" || va.UID == "" {
+			return "", fmt.Errorf("missing VolumeAttachment generation")
+		}
+		o.SetAnnotations(map[string]string{attachmentName: va.Name, attachmentUID: string(va.UID)})
+	}
 	got, err := c.dc.Resource(opGVR).Create(ctx, o, metav1.CreateOptions{})
 	if err != nil {
 		return "", fmt.Errorf("create operation for %s: %w", host, err)
@@ -149,13 +162,17 @@ func (c *opClient) remove(name string) {
 
 // run executes one volctl command for pool on host and returns its stdout.
 func (c *opClient) run(ctx context.Context, host, pool string, args ...string) (string, error) {
+	return c.runOperation(ctx, host, pool, nil, args...)
+}
+
+func (c *opClient) runOperation(ctx context.Context, host, pool string, va *storagev1.VolumeAttachment, args ...string) (string, error) {
 	// Give lists the caller's entire budget. Background scans still need a bound.
 	if _, bounded := ctx.Deadline(); !bounded || args[0] != "list" {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, opDefaultWait)
 		defer cancel()
 	}
-	name, err := c.create(ctx, host, pool, args, nil)
+	name, err := c.submit(ctx, host, pool, args, nil, va)
 	if err != nil {
 		return "", err
 	}

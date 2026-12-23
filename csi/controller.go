@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
@@ -164,57 +165,72 @@ func (c *controller) locate(ctx context.Context, pred func(vol) bool) (*located,
 
 func validID(id string) bool { return strings.HasPrefix(id, "vol-") && argOK.MatchString(id) }
 
-const servingHostAnnotation = "volctl.io/serving-host"
+const (
+	servingHostAnnotation = "volctl.io/serving-host"
+	// external-attacher persists the CSI ID before Publish and uses it to
+	// detach even after the Kubernetes Node and CSINode have disappeared.
+	attachmentNodeID = "csi.alpha.kubernetes.io/node-id"
+)
 
-func (c *controller) attachment(ctx context.Context, id string) (string, string, error) {
+func (c *controller) attachment(ctx context.Context, id, node string, publish bool) (*storagev1.VolumeAttachment, error) {
 	if c.kube == nil {
-		return "", "", fmt.Errorf("Kubernetes client unavailable")
+		return nil, fmt.Errorf("Kubernetes client unavailable")
 	}
 	vas, err := c.kube.StorageV1().VolumeAttachments().List(ctx, metav1.ListOptions{})
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
-	name, host := "", ""
-	for _, va := range vas.Items {
+	var found *storagev1.VolumeAttachment
+	for i := range vas.Items {
+		va := &vas.Items[i]
 		if va.Spec.Attacher != driverName || va.Spec.Source.PersistentVolumeName == nil {
+			continue
+		}
+		owner := va.Annotations[attachmentNodeID]
+		// A saved host can be serving even before status.attached is set
+		// (lost reply). Hold that reservation through deletion until the
+		// attacher sees successful detach and removes its finalizer.
+		reserved := va.Status.Attached || va.Annotations[servingHostAnnotation] != ""
+		if owner != node && (!reserved || (!publish && owner != "")) {
 			continue
 		}
 		pv, err := c.kube.CoreV1().PersistentVolumes().Get(ctx, *va.Spec.Source.PersistentVolumeName, metav1.GetOptions{})
 		if err != nil {
-			return "", "", err
+			return nil, err
 		}
-		if pv.Spec.CSI == nil || pv.Spec.CSI.VolumeHandle != id {
+		if pv.Spec.CSI == nil || pv.Spec.CSI.Driver != driverName || pv.Spec.CSI.VolumeHandle != id {
 			continue
 		}
-		if name != "" {
-			return "", "", fmt.Errorf("multiple attachments for %s", id)
+		if owner == "" {
+			return nil, fmt.Errorf("attachment %s for %s has no CSI node ID", va.Name, id)
 		}
-		name, host = va.Name, va.Annotations[servingHostAnnotation]
+		if owner != node {
+			return nil, fmt.Errorf("%s is attached to %s (serving host %s)", id, owner, va.Annotations[servingHostAnnotation])
+		}
+		if found != nil {
+			return nil, fmt.Errorf("multiple attachments for %s on %s", id, node)
+		}
+		found = va
 	}
-	if name == "" {
-		return "", "", fmt.Errorf("no attachment for %s", id)
+	if publish && (found == nil || found.DeletionTimestamp != nil) {
+		return nil, fmt.Errorf("no active attachment for %s on %s", id, node)
 	}
-	return name, host, nil
+	return found, nil
 }
 
-func (c *controller) saveServingHost(ctx context.Context, id, host string) (string, error) {
-	name, old, err := c.attachment(ctx, id)
+func (c *controller) saveServingHost(ctx context.Context, va *storagev1.VolumeAttachment, node string) (string, error) {
+	if host := va.Annotations[servingHostAnnotation]; host != "" {
+		return host, nil
+	}
+	if c.nodeServer == nil {
+		return "", fmt.Errorf("missing node-to-agent mapping")
+	}
+	host, err := c.nodeServer(ctx, node)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("resolve node %s: %w", node, err)
 	}
-	if old != "" {
-		return old, nil
-	}
-	va, err := c.kube.StorageV1().VolumeAttachments().Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		return "", err
-	}
-	if va.Annotations == nil {
-		va.Annotations = map[string]string{}
-	}
-	if old = va.Annotations[servingHostAnnotation]; old != "" {
-		return old, nil
-	}
+	// Update the exact attachment and resourceVersion we matched. A concurrent
+	// deletion or replacement must cause a retry, not a write to another VA.
 	va.Annotations[servingHostAnnotation] = host
 	_, err = c.kube.StorageV1().VolumeAttachments().Update(ctx, va, metav1.UpdateOptions{})
 	return host, err
@@ -415,20 +431,11 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 		return nil, status.Errorf(codes.FailedPrecondition, "%s is attached to %s", id, l.v.Host)
 	}
 	if l.v.Backend == "ceph" && len(c.servers[l.b.name]) > 1 {
-		if c.nodeServer == nil {
-			return nil, status.Error(codes.FailedPrecondition, "missing node-to-agent mapping")
-		}
-		_, host, err := c.attachment(ctx, id)
+		va, err := c.attachment(ctx, id, node, true)
 		if err != nil {
 			return nil, status.Errorf(codes.FailedPrecondition, "find attachment: %v", err)
 		}
-		if host == "" {
-			host, err = c.nodeServer(ctx, node)
-			if err != nil {
-				return nil, status.Errorf(codes.FailedPrecondition, "resolve node %s: %v", node, err)
-			}
-			host, err = c.saveServingHost(ctx, id, host)
-		}
+		host, err := c.saveServingHost(ctx, va, node)
 		if err != nil {
 			return nil, status.Errorf(codes.FailedPrecondition, "record serving host: %v", err)
 		}
@@ -474,9 +481,17 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 			return nil, status.Error(codes.FailedPrecondition, "Ceph detach requires node identity")
 		}
 		if len(c.servers[l.b.name]) > 1 {
-			_, host, err := c.attachment(ctx, id)
-			if err != nil || host == "" {
-				return nil, status.Errorf(codes.FailedPrecondition, "missing serving host for %s: %v", id, err)
+			va, err := c.attachment(ctx, id, node, false)
+			if err != nil {
+				return nil, status.Errorf(codes.FailedPrecondition, "find attachment: %v", err)
+			}
+			if va == nil || (!va.Status.Attached && va.Annotations[servingHostAnnotation] == "") {
+				// A publish that never reserved a host never sent an attach.
+				return &csi.ControllerUnpublishVolumeResponse{}, nil
+			}
+			host := va.Annotations[servingHostAnnotation]
+			if host == "" {
+				return nil, status.Errorf(codes.FailedPrecondition, "missing serving host for %s on %s", id, node)
 			}
 			b := c.servers[l.b.name][host]
 			if b == nil {

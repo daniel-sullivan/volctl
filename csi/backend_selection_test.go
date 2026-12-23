@@ -136,18 +136,22 @@ func TestServingHostPersistsAcrossLabelChanges(t *testing.T) {
 	pvName := "pv"
 	client := fake.NewSimpleClientset(
 		&corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: pvName}, Spec: corev1.PersistentVolumeSpec{PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{Driver: driverName, VolumeHandle: "vol-ab"}}}},
-		&storagev1.VolumeAttachment{ObjectMeta: metav1.ObjectMeta{Name: "va"}, Spec: storagev1.VolumeAttachmentSpec{Attacher: driverName, Source: storagev1.VolumeAttachmentSource{PersistentVolumeName: &pvName}}},
+		drainAttachment("old"),
 	)
+	ctx := t.Context()
+	for _, host := range []string{"host-a", "host-b"} {
+		c := &controller{kube: client, nodeServer: func(context.Context, string) (string, error) { return host, nil }}
+		va, err := c.attachment(ctx, "vol-ab", "nqn.old", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := c.saveServingHost(ctx, va, "nqn.old"); err != nil || got != "host-a" {
+			t.Fatalf("save: %s %v", got, err)
+		}
+	}
 	c := &controller{kube: client}
-	ctx := context.Background()
-	if got, err := c.saveServingHost(ctx, "vol-ab", "host-a"); err != nil || got != "host-a" {
-		t.Fatalf("first save: %s %v", got, err)
-	}
-	if got, err := c.saveServingHost(ctx, "vol-ab", "host-b"); err != nil || got != "host-a" {
-		t.Fatalf("retry: %s %v", got, err)
-	}
-	_, got, err := c.attachment(ctx, "vol-ab")
-	if err != nil || got != "host-a" {
-		t.Fatalf("detach lookup: %s %v", got, err)
+	va, err := c.attachment(ctx, "vol-ab", "nqn.old", false)
+	if err != nil || va == nil || va.Annotations[servingHostAnnotation] != "host-a" {
+		t.Fatalf("detach lookup: %v %v", va, err)
 	}
 }

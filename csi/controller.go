@@ -22,8 +22,10 @@ const (
 	// A host that does not answer the probe within this is down. It must fit well
 	// inside the provisioner's 15s RPC budget.
 	probeTimeout = 4 * time.Second
-	mib          = int64(1) << 20
-	defaultSize  = int64(1) << 30
+	// Leave time for the probe within the provisioner's 15 second deadline.
+	listTimeout = 10 * time.Second
+	mib         = int64(1) << 20
+	defaultSize = int64(1) << 30
 	// stateMigrated marks a copy left behind on the source pool by a migration (rollback only):
 	// never served, deleted together with the volume.
 	stateMigrated = "migrated"
@@ -76,13 +78,15 @@ func (c *controller) scanPool(pool string) (live, migrated []located, down []str
 		wg.Go(func() {
 			result := &results[i]
 			result.b = b
-			// Only this cheap probe has the short deadline: listing a Ceph pool
-			// takes longer the more volumes it holds.
+			// A list can be slow as pools grow, so give it a separate, longer
+			// deadline while still bounding a host that fails after the probe.
 			ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 			defer cancel()
 			result.kind, result.err = b.ops.run(ctx, b.node, b.name, "locate-zfs-attachment", "vol-0", "nqn.probe")
 			if result.err == nil {
-				result.volumes, result.err = b.list()
+				listCtx, stop := context.WithTimeout(context.Background(), listTimeout)
+				defer stop()
+				result.volumes, result.err = b.listContext(listCtx)
 			}
 		})
 	}

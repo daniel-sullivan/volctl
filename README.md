@@ -1,5 +1,9 @@
 # volctl
 
+Ceph creation formats and stamps a uniquely named temporary RBD image before
+renaming it to the volume ID. Concurrent creators cannot overwrite the winning
+image; an interrupted creator can leave a `volctl-tmp-` image for manual cleanup.
+
 EBS-style block volumes: ZFS zvols exported over NVMe/TCP (Linux nvmet), one subsystem per
 volume, one allowed host. ZFS user properties (`volctl:*`) are the source of truth.
 

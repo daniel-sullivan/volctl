@@ -109,7 +109,19 @@ func (c *opClient) wait(ctx context.Context, name string, phases ...string) (opR
 		if err != nil {
 			return opResult{}, err
 		}
-		for ev := range w.ResultChan() {
+	watching:
+		for {
+			var ev watch.Event
+			var ok bool
+			select {
+			case <-ctx.Done():
+				w.Stop()
+				return opResult{}, fmt.Errorf("operation %s: %w", name, ctx.Err())
+			case ev, ok = <-w.ResultChan():
+				if !ok {
+					break watching
+				}
+			}
 			if ev.Type == watch.Deleted {
 				w.Stop()
 				return opResult{}, fmt.Errorf("operation %s was deleted", name)

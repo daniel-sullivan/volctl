@@ -114,6 +114,7 @@ ceph_rbd() {
 		'create --size') eval "img=\${$#}"; (set -C; printf '{}\n' >"$pool/${img##*/}") 2>/dev/null;;
 		'image-meta list') cat "$pool/${5##*/}";;
 		'image-meta set') stub_meta "$(printf '%s' "$5" | jq -c .)" >"$pool/${3##*/}";;
+		rename\ *) ln "$pool/${2##*/}" "$pool/${3##*/}" && rm "$pool/${2##*/}";;
 		rm\ *) [ ! -e "$pool/mapped" ] && rm "$pool/${2##*/}";;
 		*) return 1;;
 	esac
@@ -128,23 +129,16 @@ ceph_map() { printf '%s\n' /dev/rbd1; }
 ceph_unmap() { :; }
 images() { ls "$pool" | grep -c '^vol-'; }
 
-# The first host dies between create and stamp: a retry replaces the image.
+# A completed image is published under its stable claim ID.
 format_ok=yes
 claim=$(ceph_claim_id "$claim_name")
 ceph_valid_vol "$claim"
-printf '{}\n' >"$pool/$claim"
 [ "$(ceph_create 1M)" = "$claim" ]
 [ "$(images)" = 1 ]
 # A retry after the stamp, before the caller saw the volume, creates nothing.
 before=$(cat "$pool/$claim")
 if (ceph_create 1M) >/dev/null 2>&1; then die 'second image for one claim'; fi
 [ "$(images)" = 1 ] && [ "$(cat "$pool/$claim")" = "$before" ]
-# An unfinished image still mapped elsewhere is left alone.
-printf '{}\n' >"$pool/$claim"
-: >"$pool/mapped"
-if (ceph_create 1M) >/dev/null 2>&1; then die 'took over a mapped image'; fi
-[ "$(cat "$pool/$claim")" = '{}' ]
-rm "$pool/mapped"
 # A failed create leaves nothing behind.
 rm "$pool/$claim"
 format_ok=no

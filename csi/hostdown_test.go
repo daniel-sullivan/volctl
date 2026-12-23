@@ -39,6 +39,7 @@ type fakeHost struct {
 	hung      bool          // operations are never answered
 	loseReply bool          // the next create runs, then the host goes down before answering
 	slowList  time.Duration // how long list takes to answer
+	hangList  bool
 	vols      map[string]*fakeVol
 }
 
@@ -122,7 +123,10 @@ func (f *fakeStorage) run(host string, args []string) *fakeOp {
 	if args[0] == "create" {
 		f.creates = append(f.creates, host)
 	}
-	if h.down || h.hung {
+	if h.down || h.hung || (args[0] == "list" && h.hangList) {
+		if h.hangList && args[0] == "list" {
+			op.delay = 24 * time.Hour
+		}
 		return op
 	}
 	fail := func(format string, a ...any) *fakeOp {
@@ -256,6 +260,18 @@ func TestHungHostIsDownAndSlowListIsNot(t *testing.T) {
 	}
 	if !slices.Equal(storage.creates, []string{"b"}) {
 		t.Fatalf("creates %v", storage.creates)
+	}
+}
+
+func TestListStopsWhenHostFailsAfterProbe(t *testing.T) {
+	t.Parallel()
+	storage, ops := newFakeStorage("a")
+	storage.set("a", func(h *fakeHost) { h.hangList = true })
+	c := zfsController(ops, []string{"a"}, claim("data", "1"))
+	start := time.Now()
+	_, err := c.CreateVolume(context.Background(), createRequest("pvc-uid-1"))
+	if status.Code(err) != codes.Unavailable || time.Since(start) > 14*time.Second {
+		t.Fatalf("hung list: error %v, elapsed %v", err, time.Since(start))
 	}
 }
 

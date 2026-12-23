@@ -33,6 +33,7 @@ func main() {
 	owner := flag.String("owner", "", "stable creating-cluster identity (agent or incus-host)")
 	ownerEnvironment := flag.String("environment", "", "encryption environment served by this agent; empty for plaintext")
 	volctlCmd := flag.String("volctl", "nsenter -t 1 -m -- /usr/sbin/volctl", "how to run the host's volctl (agent)")
+	attachmentDir := flag.String("attachment-dir", "/run/volctl/attachments", "host-visible Ceph attachment records (agent)")
 	streamAddr := flag.String("stream-addr", "", "ip:port for migration streams; default <node InternalIP>:"+streamPort+" (agent)")
 	traddr := flag.String("target-addr", "", "NVMe/TCP target address when the controller names none (node; only for volumes attached before multi-pool support)")
 	trsvcid := flag.String("target-port", "4420", "NVMe/TCP target port (node)")
@@ -62,7 +63,7 @@ func main() {
 			}
 			addr = net.JoinHostPort(nodeIP(kc, *nodeName), streamPort)
 		}
-		a := &agent{host: *nodeName, owner: *owner, environment: *ownerEnvironment, volctl: strings.Fields(*volctlCmd), listen: addr, dc: kc.dyn}
+		a := &agent{host: *nodeName, owner: *owner, environment: *ownerEnvironment, volctl: strings.Fields(*volctlCmd), listen: addr, dc: kc.dyn, attachmentDir: *attachmentDir}
 		if len(a.volctl) == 0 {
 			log.Fatal("--volctl is required")
 		}

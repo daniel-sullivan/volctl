@@ -213,3 +213,28 @@ for mode in fail_format fail_verify ambiguous; do
 		[ -z "$(ls "$pool")" ] || die "$mode left an image behind"
 	fi
 done
+
+# Reusing a volume on a host requires the same attachment generation.
+. "$(dirname "$0")/volctl-ceph"
+VOLCTL_ATTACHMENT_DIR=$root/attachments
+guarded=yes
+ceph_need_vol() { :; }
+allow_host() { :; }
+ceph_deactivate() { printf 'deactivate\n' >>"$root/generation-trace"; [ "$deactivate_ok" = yes ]; }
+ceph_publish() { printf 'publish\n' >>"$root/generation-trace"; }
+ceph_log() { :; }
+deactivate_ok=yes
+ATTACHMENT_UID=old-uid
+ceph_attach "$v" "$host" >/dev/null
+ceph_attach "$v" "$host" >/dev/null
+[ "$(tr '\n' ',' <"$root/generation-trace")" = 'deactivate,publish,publish,' ] || die 'retry did not reuse its generation'
+ATTACHMENT_UID=new-uid
+deactivate_ok=no
+if (ceph_attach "$v" "$host") >/dev/null 2>&1; then die 'in-use old generation accepted'; fi
+[ "$(cut -d ' ' -f 1 "$(ceph_generation_file "$v")")" = old-uid ] || die 'failed cleanup changed generation'
+deactivate_ok=yes
+ceph_attach "$v" "$host" >/dev/null
+[ "$(cut -d ' ' -f 1 "$(ceph_generation_file "$v")")" = new-uid ] || die 'new generation was not recorded'
+if (ceph_reconcile_attachment "$v" old-uid "$host") >/dev/null 2>&1; then die 'stale cleanup removed replacement'; fi
+ceph_reconcile_attachment "$v" new-uid "$host"
+[ ! -f "$(ceph_generation_file "$v")" ] || die 'obsolete generation remained'

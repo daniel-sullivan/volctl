@@ -514,6 +514,17 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 		if b == nil {
 			return nil, status.Errorf(codes.FailedPrecondition, "no agent %s for pool %s", host, l.b.name)
 		}
+		// A replacement krbd map fences an expired lock holder before it
+		// can acquire the lock; a live holder continues to prevent takeover.
+		probe, cancel := context.WithTimeout(ctx, probeTimeout)
+		_, probeErr := b.ops.run(probe, b.node, b.name, "locate-zfs-attachment", id, node)
+		cancel()
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+		if probeErr != nil {
+			return &csi.ControllerUnpublishVolumeResponse{}, nil
+		}
 		l.b = b
 	}
 	if _, err := l.b.ops.runOperation(ctx, l.b.node, l.b.name, va, "detach", id, node); err != nil {

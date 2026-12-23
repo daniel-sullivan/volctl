@@ -88,7 +88,12 @@ func TestDrain(t *testing.T) {
 				}
 				if tc.down {
 					storage.hosts["b"].down = true
-					if err := detach(); err == nil || !strings.Contains(err.Error(), "host unreachable") {
+					err := detach()
+					if backend == "ceph" {
+						if err != nil {
+							t.Fatalf("Ceph detach with unreachable host: %v", err)
+						}
+					} else if err == nil || !strings.Contains(err.Error(), "host unreachable") {
 						t.Fatalf("unreachable detach: %v", err)
 					}
 					if err := publish(); err == nil {

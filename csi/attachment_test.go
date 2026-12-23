@@ -203,3 +203,55 @@ func TestControllerCrash(t *testing.T) {
 		})
 	}
 }
+
+func TestReconcileAttachmentRechecksUnderHostLock(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		present bool
+		want    string
+	}{
+		{"removed", false, "run uid-1"},
+		{"still-present", true, "skip uid-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			trace := filepath.Join(dir, "trace")
+			script := filepath.Join(dir, "host")
+			body := "#!/bin/sh\nexec 9>\"$1\"\nflock 9\necho locked\nIFS= read -r decision\nprintf '%s' \"$decision\" >\"$2\"\n"
+			if err := os.WriteFile(script, []byte(body), 0700); err != nil {
+				t.Fatal(err)
+			}
+			scheme := runtime.NewScheme()
+			if err := storagev1.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			dc := dynamicfake.NewSimpleDynamicClient(scheme)
+			dc.PrependReactor("list", "volumeattachments", func(action ktesting.Action) (bool, runtime.Object, error) {
+				if err := exec.Command("flock", "-n", filepath.Join(dir, "lock"), "true").Run(); err == nil {
+					t.Fatal("API check happened without the host lock")
+				}
+				list := &unstructured.UnstructuredList{}
+				if tc.present {
+					va := drainAttachment("old")
+					va.UID = "uid-1"
+					va.Annotations[servingHostAnnotation] = "host-a"
+					obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(va)
+					if err != nil {
+						t.Fatal(err)
+					}
+					list.Items = append(list.Items, unstructured.Unstructured{Object: obj})
+				}
+				return true, list, nil
+			})
+			a := &agent{host: "host-a", dc: dc}
+			cmd := exec.CommandContext(t.Context(), script, filepath.Join(dir, "lock"), trace)
+			if err := a.runReconcileAttachment(t.Context(), cmd, "uid-1"); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(trace)
+			if err != nil || string(got) != tc.want {
+				t.Fatalf("decision %q, error %v", got, err)
+			}
+		})
+	}
+}

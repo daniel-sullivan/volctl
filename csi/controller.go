@@ -51,7 +51,7 @@ type located struct {
 }
 
 // scanPool lists each independent ZFS host and deduplicates shared Ceph pools.
-func (c *controller) scanPool(pool string) (live, migrated []located, down []string, reachable []*volctl, cephSeen bool) {
+func (c *controller) scanPool(ctx context.Context, pool string) (live, migrated []located, down []string, reachable []*volctl, cephSeen bool) {
 	nodes := make([]string, 0, len(c.servers[pool]))
 	for node := range c.servers[pool] {
 		nodes = append(nodes, node)
@@ -76,17 +76,21 @@ func (c *controller) scanPool(pool string) (live, migrated []located, down []str
 		wg.Go(func() {
 			result := &results[i]
 			result.b = b
-			// Only this cheap probe has the short deadline: listing a Ceph pool
-			// takes longer the more volumes it holds.
-			ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
-			defer cancel()
-			result.kind, result.err = b.ops.run(ctx, b.node, b.name, "locate-zfs-attachment", "vol-0", "nqn.probe")
+			// Only the reachability probe has a short deadline. Listing a large
+			// pool may take the rest of the caller's budget.
+			probe, cancel := context.WithTimeout(ctx, probeTimeout)
+			result.kind, result.err = b.ops.run(probe, b.node, b.name, "locate-zfs-attachment", "vol-0", "nqn.probe")
+			cancel()
 			if result.err == nil {
-				result.volumes, result.err = b.list()
+				result.volumes, result.err = b.listContext(ctx)
 			}
 		})
 	}
 	wg.Wait()
+	if ctx.Err() != nil {
+		// A timed-out inventory says nothing about which hosts are down.
+		return
+	}
 	for _, result := range results {
 		b, vs, kind := result.b, result.volumes, result.kind
 		if result.err != nil {
@@ -114,9 +118,12 @@ func (c *controller) scanPool(pool string) (live, migrated []located, down []str
 	return
 }
 
-func (c *controller) scan() (live, migrated []located, down []string) {
+func (c *controller) scan(ctx context.Context) (live, migrated []located, down []string) {
 	for _, pool := range c.order {
-		l, m, d, _, _ := c.scanPool(pool)
+		if ctx.Err() != nil {
+			return nil, nil, nil
+		}
+		l, m, d, _, _ := c.scanPool(ctx, pool)
 		live = append(live, l...)
 		migrated = append(migrated, m...)
 		down = append(down, d...)
@@ -126,8 +133,11 @@ func (c *controller) scan() (live, migrated []located, down []string) {
 
 // locate finds the live copy of a volume by predicate. nil with no error means it exists on
 // no backend (all reachable). Two live copies is a failed migration hand-over: refuse to guess.
-func (c *controller) locate(pred func(vol) bool) (*located, []located, error) {
-	live, migrated, down := c.scan()
+func (c *controller) locate(ctx context.Context, pred func(vol) bool) (*located, []located, error) {
+	live, migrated, down := c.scan(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, nil, status.FromContextError(err).Err()
+	}
 	var found []located
 	for _, l := range live {
 		if pred(l.v) {
@@ -296,7 +306,10 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// An unreachable ZFS host could contain an earlier attempt.
-	live, _, down, reachable, shared := c.scanPool(pool)
+	live, _, down, reachable, shared := c.scanPool(ctx, pool)
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	var existing *located
 	counts := map[string]int{}
 	for _, l := range live {
@@ -353,7 +366,7 @@ func (c *controller) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequ
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	l, old, err := c.locate(func(v vol) bool { return v.ID == id })
+	l, old, err := c.locate(ctx, func(v vol) bool { return v.ID == id })
 	if err != nil {
 		return nil, err
 	}
@@ -388,7 +401,7 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	l, _, err := c.locate(func(v vol) bool { return v.ID == id })
+	l, _, err := c.locate(ctx, func(v vol) bool { return v.ID == id })
 	if err != nil {
 		return nil, err
 	}
@@ -440,7 +453,7 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	l, _, err := c.locate(func(v vol) bool { return v.ID == id })
+	l, _, err := c.locate(ctx, func(v vol) bool { return v.ID == id })
 	if err != nil {
 		return nil, err
 	}
@@ -482,7 +495,7 @@ func (c *controller) ValidateVolumeCapabilities(ctx context.Context, req *csi.Va
 	if !validID(req.GetVolumeId()) {
 		return nil, status.Error(codes.InvalidArgument, "invalid volume id")
 	}
-	l, _, err := c.locate(func(v vol) bool { return v.ID == req.GetVolumeId() })
+	l, _, err := c.locate(ctx, func(v vol) bool { return v.ID == req.GetVolumeId() })
 	if err != nil {
 		return nil, err
 	}

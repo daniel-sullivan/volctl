@@ -109,7 +109,19 @@ func (c *opClient) wait(ctx context.Context, name string, phases ...string) (opR
 		if err != nil {
 			return opResult{}, err
 		}
-		for ev := range w.ResultChan() {
+	watching:
+		for {
+			var ev watch.Event
+			var ok bool
+			select {
+			case <-ctx.Done():
+				w.Stop()
+				return opResult{}, fmt.Errorf("operation %s: %w", name, ctx.Err())
+			case ev, ok = <-w.ResultChan():
+				if !ok {
+					break watching
+				}
+			}
 			if ev.Type == watch.Deleted {
 				w.Stop()
 				return opResult{}, fmt.Errorf("operation %s was deleted", name)
@@ -137,8 +149,12 @@ func (c *opClient) remove(name string) {
 
 // run executes one volctl command for pool on host and returns its stdout.
 func (c *opClient) run(ctx context.Context, host, pool string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, opDefaultWait)
-	defer cancel()
+	// Give lists the caller's entire budget. Background scans still need a bound.
+	if _, bounded := ctx.Deadline(); !bounded || args[0] != "list" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, opDefaultWait)
+		defer cancel()
+	}
 	name, err := c.create(ctx, host, pool, args, nil)
 	if err != nil {
 		return "", err

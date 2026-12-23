@@ -30,11 +30,13 @@ an admission policy let each agent answer only its own node's operations. The co
 every pool where a volume lives and gives the node that pool's NVMe/TCP address. StorageClasses
 pick a pool with `parameters.pool` (default `--default-pool`).
 
-A host that does not answer within four seconds counts as down. New volumes go to the hosts
-that answer. For a ZFS pool on several hosts the controller first records the chosen host on the
+A host that does not answer the reachability probe within four seconds counts as down.
+The subsequent list can take the rest of the caller's time budget. If that expires,
+the controller returns `DeadlineExceeded` and discards the incomplete inventory.
+For a ZFS pool on several hosts the controller first records the chosen host on the
 claim (`volctl.io/create-on`), so a retry goes to that host and waits for it rather than create a
-second volume elsewhere. Ceph names a claim's image after the claim, so any host can finish an
-interrupted create. A volume on a down ZFS host can't be attached, detached or deleted until
+second volume elsewhere. Any host serving a shared Ceph pool can retry a claim.
+A volume on a down ZFS host can't be attached, detached or deleted until
 that host is back; a guest's own mounts can always be removed.
 
 Moving a volume to another pool: `kubectl annotate pvc NAME volctl.yatabe.network/pool=POOL`.
@@ -184,6 +186,14 @@ Volctl can serve an encrypted RBD pool alongside ZFS. Use the same CSI driver,
 StorageClass parameters, and host-side Incus attachment as for ZFS. An RBD pool
 can have multiple physical NVMe/TCP targets in the controller's backend map; the PVC can
 move between workload hosts without moving data between storage pools.
+
+Each create attempt formats a unique `volctl-tmp-` image, verifies that the key
+opens it, and writes the final volume metadata. Only then does it rename the
+image to the claim's stable volume ID. A competing rename cannot overwrite the
+winner. A retry finds the published volume even if the first reply was lost.
+Interrupted creates can leave temporary images behind. They are hidden from
+volume listings and are not reaped automatically. Check the RBD image IDs
+before manual cleanup: an interrupted rename can leave two names for one image.
 
 On the target, add the pool name to the space-separated `VOLCTL_POOLS` and set
 `VOLCTL_CEPH_POOLS="pool=owner:environment"` in `/etc/volctl.conf`. For each such

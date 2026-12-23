@@ -123,7 +123,7 @@ func TestSharedZFSPoolPlacementAndDiscovery(t *testing.T) {
 	if createdOn != "b" {
 		t.Fatalf("volume created on %q, want b", createdOn)
 	}
-	got, _, err := c.locate(func(v vol) bool { return v.ID == "vol-bb" })
+	got, _, err := c.locate(t.Context(), func(v vol) bool { return v.ID == "vol-bb" })
 	if err != nil || got == nil || got.b.node != "b" {
 		t.Fatalf("location = %+v, %v", got, err)
 	}

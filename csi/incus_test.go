@@ -16,7 +16,7 @@ import (
 
 func TestIncusValidation(t *testing.T) {
 	t.Parallel()
-	s := &incusService{guests: map[string]bool{"guest-a": true}, backends: map[string]incusBackend{"dev": {}}}
+	s := &incusService{guests: map[string]bool{"guest-a": true}, backends: []incusBackend{{pool: "dev"}}}
 	for _, tc := range []struct {
 		name  string
 		req   incusRequest
@@ -60,7 +60,7 @@ func TestIncusVolumeEnvironmentAndMigration(t *testing.T) {
 			dc.PrependReactor("get", "volctloperations", func(a ktesting.Action) (bool, runtime.Object, error) {
 				return true, &unstructured.Unstructured{Object: map[string]any{"metadata": map[string]any{"name": "operation"}, "status": map[string]any{"phase": phaseDone, "output": tc.output}}}, nil
 			})
-			s := &incusService{environment: "dev", node: &node{hostnqn: "nqn.host"}, backends: map[string]incusBackend{"src": {host: "h"}}, ops: &opClient{dc: dc}}
+			s := &incusService{environment: "dev", node: &node{hostnqn: "nqn.host"}, backends: []incusBackend{{pool: "src", host: "h"}}, ops: &opClient{dc: dc}}
 			_, err := s.volumePool(context.Background(), incusRequest{Volume: "vol-ab"})
 			if (err == nil) != tc.want {
 				t.Fatalf("got %v", err)
@@ -71,7 +71,7 @@ func TestIncusVolumeEnvironmentAndMigration(t *testing.T) {
 
 func TestIncusSocketBindsGuest(t *testing.T) {
 	t.Parallel()
-	s := &incusService{guests: map[string]bool{"guest-a": true}, backends: map[string]incusBackend{}}
+	s := &incusService{guests: map[string]bool{"guest-a": true}, backends: nil}
 	r := httptest.NewRequest(http.MethodPost, "/attach", strings.NewReader(`{"Volume":"vol-ab","Guest":"guest-b","Pool":"missing"}`))
 	w := httptest.NewRecorder()
 	s.serve("guest-a", w, r)
@@ -120,9 +120,9 @@ func TestLegacyDetachProbesMetadataBeforeSelectingPool(t *testing.T) {
 				}
 				return true, &unstructured.Unstructured{Object: map[string]any{"metadata": map[string]any{"name": "operation"}, "status": map[string]any{"phase": phaseDone, "output": output}}}, nil
 			})
-			backends := make(map[string]incusBackend)
+			var backends []incusBackend
 			for key := range tc.responses {
-				backends[key] = incusBackend{host: "h"}
+				backends = append(backends, incusBackend{pool: key, host: "h"})
 			}
 			s := &incusService{node: &node{hostnqn: "nqn.host"}, backends: backends, ops: &opClient{dc: dc}}
 			got, err := s.detachPool(context.Background(), incusRequest{Volume: "vol-ab"})
@@ -232,8 +232,12 @@ func TestAttachRecoveryStateMachine(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			r := incusRequest{Guest: "guest", Volume: "vol-ab", Pool: "dev"}
-			s := &incusService{root: "/back", expose: "/expose", guestRoot: "/guest", guests: map[string]bool{"guest": true}, backends: map[string]incusBackend{"dev": {}}}
+			backends, err := parseIncusBackends("dev=a@192.0.2.1,dev=b@192.0.2.2")
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := incusRequest{Guest: "guest", Volume: "vol-ab", Pool: "dev", ServingHost: "b", Traddr: "192.0.2.2"}
+			s := &incusService{root: "/back", expose: "/expose", guestRoot: "/guest", guests: map[string]bool{"guest": true}, backends: backends}
 			view, back := s.view(r), "/back/vol-ab"
 			devices := tc.stale
 			mounts := map[string]bool{view: tc.orphanView, back: tc.orphanBacking}
@@ -247,7 +251,12 @@ func TestAttachRecoveryStateMachine(t *testing.T) {
 			}
 			ops := attachmentOps{
 				pool: func(context.Context, incusRequest) (incusBackend, error) {
-					return incusBackend{target: "127.0.0.1"}, nil
+					for _, b := range backends {
+						if b.matches(r) {
+							return b, nil
+						}
+					}
+					return incusBackend{}, fmt.Errorf("unknown backend")
 				},
 				source: func(context.Context, incusRequest) (string, error) {
 					if devices {
@@ -270,7 +279,12 @@ func TestAttachRecoveryStateMachine(t *testing.T) {
 					mounts[p] = false
 					return nil
 				},
-				connected: func(string) bool { return false }, connect: func(string, string) (string, error) { return "/dev/test", step("connect") }, disconnect: func(string) error { return step("disconnect") }, cap: func(string, string) error { return step("cap") },
+				connected: func(string) bool { return false }, connect: func(_ string, addr string) (string, error) {
+					if addr != "192.0.2.2" {
+						t.Fatalf("wrong backend %s", addr)
+					}
+					return "/dev/test", step("connect")
+				}, disconnect: func(string) error { return step("disconnect") }, cap: func(string, string) error { return step("cap") },
 				mountBacking: func(_, p, _ string) error {
 					if err := step("mount"); err != nil {
 						return err
@@ -299,7 +313,7 @@ func TestAttachRecoveryStateMachine(t *testing.T) {
 				},
 			}
 			s.testOps = &ops
-			err := s.attach(context.Background(), r)
+			err = s.attach(context.Background(), r)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("error %v", err)
 			}
@@ -307,5 +321,29 @@ func TestAttachRecoveryStateMachine(t *testing.T) {
 				t.Fatalf("calls %s want %s", got, strings.Join(tc.want, ","))
 			}
 		})
+	}
+}
+
+func TestIncusRepeatedPoolRouting(t *testing.T) {
+	if _, err := parseIncusBackends("dev=a@192.0.2.1,dev=a@192.0.2.2"); err == nil {
+		t.Fatal("accepted duplicate pool and host")
+	}
+	backends, err := parseIncusBackends("dev=a@192.0.2.1,dev=b@192.0.2.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &incusService{backends: backends, guests: map[string]bool{"guest": true}}
+	req := incusRequest{Guest: "guest", Volume: "vol-ab", Pool: "dev"}
+	if s.validate(req) == nil {
+		t.Fatal("ambiguous pool accepted")
+	}
+	req.ServingHost = "a"
+	req.Traddr = "192.0.2.2"
+	if s.validate(req) == nil {
+		t.Fatal("wrong address accepted")
+	}
+	req.ServingHost = "b"
+	if err := s.validate(req); err != nil {
+		t.Fatal(err)
 	}
 }

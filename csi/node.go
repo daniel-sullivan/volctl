@@ -335,7 +335,7 @@ func (n *node) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolume
 		if !validID(id) {
 			return nil, status.Error(codes.InvalidArgument, "volume id required")
 		}
-		r := incusRequest{Volume: id, Pool: req.GetPublishContext()["pool"], Guest: n.incusGuest, FSType: req.GetVolumeCapability().GetMount().GetFsType()}
+		r := n.incusAttachment(req)
 		if err := incusCall(ctx, n.incusEndpoint, "attach", r); err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}

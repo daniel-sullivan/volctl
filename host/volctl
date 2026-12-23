@@ -115,7 +115,7 @@ exists() { zfs list -H -o name "$VOLROOT/$1" >/dev/null 2>&1; }
 need_vol() { case "$1" in vol-[0-9a-f]*) ;; *) die "bad volume id '$1'";; esac; exists "$1" || die "no such volume $1"; [ "$(prop "$1" owner)" = "$OWNER" ] || die "volume $1 is not owned by $OWNER"; }
 nqn() { echo "$NQN_PREFIX:$1"; }
 
-zprop() { zfs get -H -o value "$1" "$2"; }
+zprop() { zfs get -Hp -o value "$1" "$2"; }
 
 require_environment() {
 	[ "$1" = "$ENVIRONMENT" ] || die "pool $POOL does not serve requested encryption environment '${1:-plaintext}'"
@@ -237,16 +237,31 @@ zvol_device() {
 }
 
 nvmet_publish() { # vol host — idempotent
-	local v=$1 h=$2 dev
+	local v=$1 h=$2 dev mapper opened= exported=
 	check_volume_environment "$v"
 	allow_host "$h"
+	nvmet_up
+	nvmet_other_port "$v" && die "volume exported on another port"
+	published "$v" && exported=1
 	dev=$(zvol_device "$v") || die "zvol device did not appear"
 	if [ -n "$ENVIRONMENT" ]; then
 		volume_crypto_verify "$v" "$dev" || die "wrong key or invalid LUKS2 volume"
+		mapper=$(_volume_crypto_mapper "$v") || die "invalid volume id"
+		[ -e "$VOLUME_CRYPTO_MAPPER/$mapper" ] || opened=1
 		dev=$(volume_crypto_open "$v" "$dev") || die "cannot open encrypted volume"
 	fi
-	nvmet_up
-	nvmet_publish_device "$v" "$h" "$dev"
+	if nvmet_publish_device "$v" "$h" "$dev"; then
+		[ "$3" = attach ] || return 0
+		zfs set "$P:state=in-use" "$P:host=$h" "$P:attached=$(now)" "$VOLROOT/$v" && return 0
+		echo "volctl: cannot record attachment" >&2
+	fi
+	if [ -z "$exported" ]; then
+		nvmet_unpublish "$v" || echo "volctl: failed to roll back export" >&2
+	fi
+	if [ -n "$opened" ]; then
+		volume_crypto_close "$v" || echo "volctl: failed to roll back mapping" >&2
+	fi
+	return 1
 }
 
 nvmet_publish_device() { # shared export path: vol host block-device
@@ -277,17 +292,16 @@ nvmet_unpublish() { # vol — idempotent; unlinking from the port tears down liv
 	fi
 	rm -f "$NVMET/ports/$PORT_ID/subsystems/$(nqn "$v")" || return 1
 	for h in "$s"/allowed_hosts/*; do
-		if [ -L "$h" ]; then rm -f "$h" || return 1; fi
+		if [ -L "$h" ]; then
+			rm -f "$h" || return 1
+			# configfs refuses removal while another subsystem still references it.
+			rmdir "$NVMET/hosts/$(basename "$h")" 2>/dev/null || :
+		fi
 	done
 	if [ -d "$s/namespaces/1" ]; then
 		echo 0 > "$s/namespaces/1/enable" && rmdir "$s/namespaces/1" || return 1
 	fi
 	rmdir "$s" || return 1
-	# drop host entries no subsystem references any more
-	for h in "$NVMET"/hosts/*; do
-		[ -d "$h" ] || continue
-		ls "$NVMET"/subsystems/*/allowed_hosts/"${h##*/}" >/dev/null 2>&1 || rmdir "$h" 2>/dev/null
-	done
 	return 0
 }
 
@@ -370,8 +384,7 @@ cmd_attach() {
 	[ "$(prop "$v" state)" = migrated ] && die "$v was migrated to $(prop "$v" migrated-to); not served here"
 	local cur; cur=$(prop "$v" host)
 	[ -n "$cur" ] && [ "$cur" != "$h" ] && die "$v is attached to $cur; detach first"
-	nvmet_publish "$v" "$h" || { nvmet_unpublish "$v"; die "nvmet publish failed"; }
-	setp "$v" state=in-use host="$h" attached="$(now)"
+	nvmet_publish "$v" "$h" attach || die "nvmet publish failed"
 	event "$v" attach "host=$h"
 	echo "$(nqn "$v")"
 }
@@ -426,8 +439,10 @@ age() { # seconds -> 5s/12m/3h/4d
 
 # state as shown: in-use | available | orphaned (never/no longer attached delete-on-detach) | expired
 vol_rows() { # vol|size|used|class|state|host|lifecycle|created|expires|name|origin|environment
-	local t; t=$(now)
-	zfs list -H -p -t volume -r -d 1 -o name,volsize,used,$P:class,$P:state,$P:host,$P:lifecycle,$P:created,$P:expires,$P:name,$P:origin,$P:environment,$P:owner "$VOLROOT" 2>/dev/null | tr '\t' '|' |
+	local t rows; t=$(now)
+	rows=$(zfs list -H -p -t volume -r -d 1 -o name,volsize,used,$P:class,$P:state,$P:host,$P:lifecycle,$P:created,$P:expires,$P:name,$P:origin,$P:environment,$P:owner "$VOLROOT") || return 1
+	[ -n "$rows" ] || return 0
+	printf '%s\n' "$rows" | tr '\t' '|' |
 	while IFS='|' read -r name size used class state host lc created expires tag origin env owner; do
 		[ "$owner" = "$OWNER" ] || continue
 		v=${name##*/}
@@ -450,10 +465,11 @@ jnum() { case $1 in ''|*[!0-9]*) echo null;; *) echo "$1";; esac; }
 hsize() { awk -v b="$1" 'BEGIN{split("B K M G T",u," "); i=1; while(b>=1024&&i<5){b/=1024;i++} printf (b<10&&i>1)?"%.1f%s":"%.0f%s", b, u[i]}'; }
 
 cmd_list() {
+	local rows; rows=$(vol_rows) || die "cannot list volumes"
 	parse_opts "$@"; local t; t=$(now)
 	if [ -n "$JSON" ]; then
 		echo "["; local first=1
-		vol_rows | while IFS='|' read -r v size used class state host lc created expires tag origin env; do
+		printf '%s\n' "$rows" | sed '/^$/d' | while IFS='|' read -r v size used class state host lc created expires tag origin env; do
 			[ -n "$first" ] || echo ","; first=
 			printf '  {"id":"%s","size":%s,"used":%s,"class":"%s","state":"%s","host":"%s","lifecycle":"%s","created":%s,"expires":%s,"name":"%s","origin":"%s","nqn":"%s"' \
 				"$v" "$size" "$used" "$class" "$state" "${host#-}" "$lc" "$(jnum "$created")" "$(jnum "$expires")" "${tag#-}" "$origin" "$(nqn "$v")"
@@ -462,7 +478,7 @@ cmd_list() {
 		done; echo; echo "]"; return
 	fi
 	printf '%-13s %-10s %6s %6s %-10s %-34s %-17s %5s %s\n' VOLUME CLASS SIZE USED STATE HOST LIFECYCLE AGE "EXPIRES/NAME"
-	vol_rows | while IFS='|' read -r v size used class state host lc created expires tag origin env; do
+	printf '%s\n' "$rows" | sed '/^$/d' | while IFS='|' read -r v size used class state host lc created expires tag origin env; do
 		ex=-; [ "$expires" != - ] && { d=$((expires - t)); [ $d -gt 0 ] && ex="in $(age $d)" || ex="expired"; }
 		[ "$tag" != - ] && [ -n "$tag" ] && ex="$ex $tag"
 		printf '%-13s %-10s %6s %6s %-10s %-34s %-17s %5s %s\n' "$v" "$class" "$(hsize "$size")" "$(hsize "$used")" "$state" \
@@ -492,8 +508,9 @@ cmd_events() {
 }
 
 cmd_reap() {
+	local rows; rows=$(vol_rows) || die "cannot list volumes"
 	local t; t=$(now)
-	vol_rows | while IFS='|' read -r v size used class state host lc created expires tag origin env; do
+	printf '%s\n' "$rows" | sed '/^$/d' | while IFS='|' read -r v size used class state host lc created expires tag origin env; do
 		case "$state" in
 			orphaned)
 				# never-attached volumes get a grace period after creation
@@ -590,7 +607,8 @@ cmd_resize() {
 	if [ -n "$ENVIRONMENT" ]; then
 		mapper=$(_volume_crypto_mapper "$v") || die "invalid volume id"
 		if [ -e "/dev/mapper/$mapper" ]; then
-			cryptsetup resize "$mapper" || die "cannot resize LUKS mapping"
+			local key; key=$(volume_crypto_key) || die "cannot read encryption key"
+			cryptsetup resize --key-file "$key" --keyfile-size 32 "$mapper" || die "cannot resize LUKS mapping"
 		fi
 	fi
 }
@@ -633,9 +651,10 @@ held_anywhere() { # VOL: attached in any of this host's pools (subsystems are pe
 }
 
 cmd_reconcile() {
+	local rows; rows=$(vol_rows) || die "cannot list volumes"
 	nvmet_up
 	local failed=0
-	vol_rows | (
+	printf '%s\n' "$rows" | sed '/^$/d' | (
 	while IFS='|' read -r v size used class state host lc created expires tag origin env; do
 		case "$state" in
 			in-use|in-use\?)

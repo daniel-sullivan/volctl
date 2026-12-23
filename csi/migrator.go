@@ -191,6 +191,10 @@ func (m *migrator) reconcile(ctx context.Context, key string) error {
 	}
 	id := pv.Spec.CSI.VolumeHandle
 	a := pvc.Annotations
+	// During handover both copies may be retired. Discover them before requiring a live copy.
+	if a[annPhase] == phaseSwitch {
+		return m.switchOver(ctx, pvc, pv, id, a[annSnap])
+	}
 	m.c.mu.Lock()
 	l, _, err := m.c.locate(func(v vol) bool { return v.ID == id })
 	m.c.mu.Unlock()
@@ -243,8 +247,6 @@ func (m *migrator) reconcile(ctx context.Context, key string) error {
 		return m.copying(ctx, key, pvc, id, l.b, m.c.migrationBackend(to), a[annSnap])
 	case phaseFenced:
 		return m.fence(ctx, key, pvc, pv, id, l.b)
-	case phaseSwitch:
-		return m.switchOver(ctx, pvc, pv, id, a[annSnap])
 	}
 	return nil
 }
@@ -364,7 +366,14 @@ func (m *migrator) switchOver(ctx context.Context, pvc *corev1.PersistentVolumeC
 			if b == dst {
 				continue
 			}
-			if ss, err := snapsOf(b, id); err == nil && contains(ss, snap+"-1") {
+			ss, err := snapsOf(b, id)
+			if err != nil {
+				return m.fail(pvc, phaseSwitch, err)
+			}
+			if contains(ss, snap+"-1") || contains(ss, snap+"-2") {
+				if src != nil {
+					return m.fail(pvc, phaseSwitch, fmt.Errorf("multiple sources for %s", id))
+				}
 				src = b
 			}
 		}
@@ -376,30 +385,49 @@ func (m *migrator) switchOver(ctx context.Context, pvc *corev1.PersistentVolumeC
 	if err != nil {
 		return m.fail(pvc, phaseSwitch, err)
 	}
+	if sv == nil {
+		return m.fail(pvc, phaseSwitch, fmt.Errorf("missing source %s", id))
+	}
+	dv, err := find(dst, id)
+	if err != nil || dv == nil || dv.Environment != sv.Environment {
+		return m.fail(pvc, phaseSwitch, fmt.Errorf("destination copy missing or wrong environment: %v", err))
+	}
+	ss, err := snapsOf(src, id)
+	if err != nil {
+		return m.fail(pvc, phaseSwitch, err)
+	}
+	ds, err := snapsOf(dst, id)
+	if err != nil {
+		return m.fail(pvc, phaseSwitch, err)
+	}
 	var n int64
-	if sv != nil && sv.State != stateMigrated { // not yet handed over
-		ss, _ := snapsOf(src, id)
-		if !contains(ss, snap+"-2") {
-			if _, err := src.run("snapshot", id, snap+"-2"); err != nil {
+	final := snap + "-2"
+	if sv.State != stateMigrated {
+		if dv.State != stateMigrated {
+			return m.fail(pvc, phaseSwitch, fmt.Errorf("both copies live for %s", id))
+		}
+		if !contains(ss, final) {
+			if _, err := src.run("snapshot", id, final); err != nil {
 				return m.fail(pvc, phaseSwitch, err)
 			}
 		}
-		ds, _ := snapsOf(dst, id)
-		if !contains(ds, snap+"-2") {
-			if n, err = m.transfer(ctx, src, dst, id, snap+"-1", snap+"-2", sv.Environment, true); err != nil {
+		if !contains(ds, final) {
+			if n, err = m.transfer(ctx, src, dst, id, snap+"-1", final, sv.Environment, true); err != nil {
 				return m.fail(pvc, phaseSwitch, err)
 			}
 		}
+	} else if !contains(ss, final) || !contains(ds, final) {
+		return m.fail(pvc, phaseSwitch, fmt.Errorf("missing final snapshot for %s", id))
+	}
+	if dv.State == stateMigrated {
 		if err := checkReceived(dst, id, sv.Environment); err != nil {
 			return m.fail(pvc, phaseSwitch, err)
 		}
-		if _, err := src.run("retire", id, dst.name); err != nil {
-			return m.fail(pvc, phaseSwitch, err)
+		if sv.State != stateMigrated {
+			if _, err := src.run("retire", id, dst.name+"@"+dst.node); err != nil {
+				return m.fail(pvc, phaseSwitch, err)
+			}
 		}
-	}
-	if dv, err := find(dst, id); err != nil || dv == nil {
-		return m.fail(pvc, phaseSwitch, fmt.Errorf("destination copy missing: %v", err))
-	} else if dv.State == stateMigrated {
 		if _, err := dst.run("adopt", id); err != nil {
 			return m.fail(pvc, phaseSwitch, err)
 		}
@@ -413,7 +441,7 @@ func (m *migrator) switchOver(ctx context.Context, pvc *corev1.PersistentVolumeC
 		}
 	}
 	started, _ := time.Parse(time.RFC3339, pvc.Annotations[annStarted])
-	summary := fmt.Sprintf("%s -> %s at %s (final %s, %s total)", src.name, dst.name,
+	summary := fmt.Sprintf("%s@%s -> %s@%s at %s (final %s, %s total)", src.name, src.node, dst.name, dst.node,
 		time.Now().UTC().Format(time.RFC3339), human(n), time.Since(started).Round(time.Second))
 	if err := m.patch(pvc, map[string]*string{annPhase: nil, annTo: nil, annSnap: nil, annStarted: nil,
 		annCurrent: sp(dst.name + "@" + dst.node), annLast: sp(summary), annError: nil}); err != nil {

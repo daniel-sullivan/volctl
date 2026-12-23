@@ -25,12 +25,12 @@ import (
 	mount "k8s.io/mount-utils"
 )
 
-type incusRequest struct{ Volume, Pool, Guest, FSType string }
-type incusBackend struct{ host, target string }
+type incusRequest struct{ Volume, Pool, ServingHost, Traddr, Guest, FSType string }
+type incusBackend struct{ pool, host, target string }
 type incusService struct {
 	environment, project, root, guestRoot, expose string
 	guests                                        map[string]bool
-	backends                                      map[string]incusBackend
+	backends                                      []incusBackend
 	ops                                           *opClient
 	node                                          *node
 	mu                                            sync.Mutex
@@ -40,13 +40,23 @@ type incusService struct {
 var incusGuestName = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9-]*$")
 var incusVolumeID = regexp.MustCompile("^vol-[0-9a-f]+$")
 
+func (b incusBackend) matches(r incusRequest) bool {
+	return (r.Pool == "" || r.Pool == b.pool) && (r.ServingHost == "" || r.ServingHost == b.host) && (r.Traddr == "" || r.Traddr == b.target)
+}
+
 func (s *incusService) validate(r incusRequest) error {
 	if !incusVolumeID.MatchString(r.Volume) || !incusGuestName.MatchString(r.Guest) || !s.guests[r.Guest] {
 		return fmt.Errorf("invalid volume or guest")
 	}
 	if r.Pool != "" {
-		if _, ok := s.backends[r.Pool]; !ok {
-			return fmt.Errorf("unknown pool %q", r.Pool)
+		matches := 0
+		for _, b := range s.backends {
+			if b.matches(r) {
+				matches++
+			}
+		}
+		if matches != 1 {
+			return fmt.Errorf("unknown or ambiguous backend %s@%s", r.Pool, r.ServingHost)
 		}
 	}
 	if r.FSType != "" && r.FSType != "ext4" {
@@ -55,11 +65,12 @@ func (s *incusService) validate(r incusRequest) error {
 	return nil
 }
 func (s *incusService) volumePool(ctx context.Context, r incusRequest) (incusBackend, error) {
-	for pool, b := range s.backends {
-		if r.Pool != "" && pool != r.Pool {
+	var found incusBackend
+	for _, b := range s.backends {
+		if !b.matches(r) {
 			continue
 		}
-		out, err := s.ops.run(ctx, b.host, pool, "list", "--json")
+		out, err := s.ops.run(ctx, b.host, b.pool, "list", "--json")
 		if err != nil {
 			return incusBackend{}, fmt.Errorf("list pool: %w", err)
 		}
@@ -69,9 +80,15 @@ func (s *incusService) volumePool(ctx context.Context, r incusRequest) (incusBac
 		}
 		for _, v := range volumes {
 			if v.ID == r.Volume && v.Environment == s.environment && v.Host == s.node.hostnqn && (v.State == "in-use" || v.State == "in-use?") {
-				return b, nil
+				if found.pool != "" {
+					return incusBackend{}, fmt.Errorf("ambiguous attachment for %s", r.Volume)
+				}
+				found = b
 			}
 		}
+	}
+	if found.pool != "" {
+		return found, nil
 	}
 	return incusBackend{}, fmt.Errorf("volume not found in pool")
 }
@@ -79,16 +96,12 @@ func (s *incusService) volumePool(ctx context.Context, r incusRequest) (incusBac
 // Legacy CSI unpublish has no pool. Query exact scoped metadata; the
 // probe classifies Ceph without reading or parsing any Ceph credential.
 func (s *incusService) detachPool(ctx context.Context, r incusRequest) (incusRequest, error) {
-	if r.Pool != "" || len(s.backends) == 1 {
-		if r.Pool == "" {
-			for pool := range s.backends {
-				r.Pool = pool
-			}
+	var match incusBackend
+	for _, backend := range s.backends {
+		if !backend.matches(r) {
+			continue
 		}
-		return r, nil
-	}
-	match := ""
-	for pool, backend := range s.backends {
+		pool := backend.pool
 		out, err := s.ops.run(ctx, backend.host, pool, "locate-zfs-attachment", r.Volume, s.node.hostnqn)
 		if err != nil {
 			return r, fmt.Errorf("look up legacy attachment in pool %q: %w", pool, err)
@@ -105,27 +118,47 @@ func (s *incusService) detachPool(ctx context.Context, r incusRequest) (incusReq
 			}
 			for _, v := range volumes {
 				if v.ID == r.Volume && v.Environment == s.environment && v.Host == s.node.hostnqn && (v.State == "in-use" || v.State == "in-use?") {
-					if match != "" {
+					if match.pool != "" {
 						return r, fmt.Errorf("ambiguous attachment for %s", r.Volume)
 					}
-					match = pool
+					match = backend
 				}
 			}
 		case "missing":
 		case "attached":
-			if match != "" {
+			if match.pool != "" {
 				return r, fmt.Errorf("ambiguous legacy ZFS attachment for %s", r.Volume)
 			}
-			match = pool
+			match = backend
 		default:
 			return r, fmt.Errorf("unexpected attachment lookup response for pool %q", pool)
 		}
 	}
-	if match == "" {
+	if match.pool == "" {
 		return r, fmt.Errorf("no unique attachment pool for legacy volume %s", r.Volume)
 	}
-	r.Pool = match
+	r.Pool, r.ServingHost, r.Traddr = match.pool, match.host, match.target
 	return r, nil
+}
+func (s *incusService) checkConnection(ctx context.Context, r incusRequest) error {
+	d := subsystemDir(nqnPrefix + r.Volume)
+	if d != "" {
+		for _, b := range s.backends {
+			if b.matches(r) && connectedTo(d, b.target) {
+				r.Traddr = b.target
+				break
+			}
+		}
+		if r.Traddr == "" || !connectedTo(d, r.Traddr) {
+			return fmt.Errorf("unrecognized connection for %s", r.Volume)
+		}
+	}
+	r, err := s.detachPool(ctx, r)
+	if err != nil {
+		return err
+	}
+	_, err = s.volumePool(ctx, r)
+	return err
 }
 func (s *incusService) command(ctx context.Context, args ...string) error {
 	cmd := exec.CommandContext(ctx, "incus", append([]string{"--project", s.project}, args...)...)
@@ -349,6 +382,9 @@ func (s *incusService) attach(ctx context.Context, r incusRequest) (retErr error
 			if err != nil {
 				return err
 			}
+			if d := subsystemDir(q); d != "" && !connectedTo(d, b.target) {
+				return fmt.Errorf("volume connected to another backend")
+			}
 			if !mounted {
 				return fmt.Errorf("attached volume missing backing mount")
 			}
@@ -471,11 +507,7 @@ func (s *incusService) detach(ctx context.Context, r incusRequest) error {
 	if source == "" && !vm && !bm && subsystemDir(nqnPrefix+r.Volume) == "" {
 		return nil
 	}
-	r, err = s.detachPool(ctx, r)
-	if err != nil {
-		return err
-	}
-	if _, err := s.volumePool(ctx, r); err != nil {
+	if err := s.checkConnection(ctx, r); err != nil {
 		return err
 	}
 	if source != "" {
@@ -557,8 +589,17 @@ func (s *incusService) reconcileGuest(ctx context.Context, guest string) error {
 		if name == id || !incusVolumeID.MatchString(id) {
 			continue
 		}
-		if _, err := s.reconcileDevice(ctx, incusRequest{Guest: guest, Volume: id}, o); err != nil {
+		r := incusRequest{Guest: guest, Volume: id}
+		active, err := s.reconcileDevice(ctx, r, o)
+		if err != nil {
 			return err
+		}
+		// Surviving mounts must still belong to the actual NVMe target.
+		// Stale devices are removed above and CSI stages afresh after boot.
+		if active {
+			if err := s.checkConnection(ctx, r); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -614,8 +655,18 @@ func incusCall(ctx context.Context, endpoint, action string, r incusRequest) err
 	}
 	return nil
 }
+func (n *node) incusAttachment(req interface {
+	GetVolumeId() string
+	GetVolumeCapability() *csi.VolumeCapability
+	GetPublishContext() map[string]string
+}) incusRequest {
+	pub := req.GetPublishContext()
+	return incusRequest{Volume: req.GetVolumeId(), Guest: n.incusGuest, FSType: req.GetVolumeCapability().GetMount().GetFsType(),
+		Pool: pub["pool"], ServingHost: pub["serving-host"], Traddr: pub["traddr"]}
+}
+
 func (n *node) incusStage(ctx context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
-	r := incusRequest{Volume: req.GetVolumeId(), Pool: req.GetPublishContext()["pool"], Guest: n.incusGuest, FSType: req.GetVolumeCapability().GetMount().GetFsType()}
+	r := n.incusAttachment(req)
 	if err := incusCall(ctx, n.incusEndpoint, "attach", r); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -638,18 +689,20 @@ func (n *node) incusStage(ctx context.Context, req *csi.NodeStageVolumeRequest) 
 func (n *node) incusDetach(ctx context.Context, id string) error {
 	return incusCall(ctx, n.incusEndpoint, "detach", incusRequest{Volume: id, Guest: n.incusGuest})
 }
-func parseIncusBackends(input string) (map[string]incusBackend, error) {
-	out := map[string]incusBackend{}
+func parseIncusBackends(input string) ([]incusBackend, error) {
+	out := []incusBackend{}
 	for _, kv := range strings.Split(input, ",") {
 		pool, rest, ok := strings.Cut(kv, "=")
 		host, ip, ok2 := strings.Cut(rest, "@")
 		if !ok || !ok2 || !argOK.MatchString(pool) || !argOK.MatchString(host) || net.ParseIP(ip) == nil {
 			return nil, fmt.Errorf("invalid backend %q", kv)
 		}
-		if _, ok := out[pool]; ok {
-			return nil, fmt.Errorf("duplicate pool %q", pool)
+		for _, b := range out {
+			if b.pool == pool && b.host == host {
+				return nil, fmt.Errorf("duplicate backend %s@%s", pool, host)
+			}
 		}
-		out[pool] = incusBackend{host, ip}
+		out = append(out, incusBackend{pool, host, ip})
 	}
 	return out, nil
 }

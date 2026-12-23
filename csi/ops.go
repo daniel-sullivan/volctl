@@ -98,6 +98,10 @@ func resultOf(o *unstructured.Unstructured) opResult {
 
 // wait blocks until the operation reaches one of phases (or finishes), or ctx ends.
 func (c *opClient) wait(ctx context.Context, name string, phases ...string) (opResult, error) {
+	return c.waitUntil(ctx, name, nil, phases...)
+}
+
+func (c *opClient) waitUntil(ctx context.Context, name string, unclaimed <-chan time.Time, phases ...string) (opResult, error) {
 	want := func(p string) bool {
 		if p == phaseDone || p == phaseFailed {
 			return true
@@ -127,6 +131,9 @@ func (c *opClient) wait(ctx context.Context, name string, phases ...string) (opR
 			var ev watch.Event
 			var ok bool
 			select {
+			case <-unclaimed:
+				w.Stop()
+				return opResult{}, nil // no acknowledgment yet; caller rechecks
 			case <-ctx.Done():
 				w.Stop()
 				return opResult{}, fmt.Errorf("operation %s: %w", name, ctx.Err())
@@ -134,6 +141,10 @@ func (c *opClient) wait(ctx context.Context, name string, phases ...string) (opR
 				if !ok {
 					break watching
 				}
+			}
+			if ev.Type == watch.Error {
+				w.Stop()
+				return opResult{}, fmt.Errorf("watch operation %s failed", name)
 			}
 			if ev.Type == watch.Deleted {
 				w.Stop()
@@ -158,6 +169,51 @@ func (c *opClient) remove(name string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	_ = c.dc.Resource(opGVR).Delete(ctx, name, metav1.DeleteOptions{})
+}
+
+// A detach is acknowledged before the agent waits on storage or host
+// locks. Never infer host death from an API error or an RPC deadline.
+func (c *opClient) detach(ctx context.Context, host, pool string, va *storagev1.VolumeAttachment, id, node string, shared bool) error {
+	if !shared {
+		_, err := c.runOperation(ctx, host, pool, va, "detach", id, node)
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, opDefaultWait)
+	defer cancel()
+	name, err := c.submit(ctx, host, pool, []string{"detach", id, node}, nil, va)
+	if err != nil {
+		return err
+	}
+	r, err := c.waitUntil(ctx, name, time.After(probeTimeout), phaseRunning)
+	if err == nil && r.Phase == "" {
+		res := c.dc.Resource(opGVR)
+		op, getErr := res.Get(ctx, name, metav1.GetOptions{})
+		if getErr != nil {
+			c.remove(name)
+			return getErr
+		}
+		r = resultOf(op)
+		if r.Phase == "" {
+			// Race a late agent claim atomically. A conflict means retry;
+			// only krbd can fence the old client on subsequent publish.
+			uid, rv := op.GetUID(), op.GetResourceVersion()
+			if uid == "" || rv == "" || op.GetAnnotations()[attachmentUID] != string(va.UID) {
+				return fmt.Errorf("cannot identify pending detach %s", name)
+			}
+			return res.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &rv}})
+		}
+	}
+	defer c.remove(name)
+	if err == nil && r.Phase == phaseRunning {
+		r, err = c.wait(ctx, name)
+	}
+	if err != nil {
+		return fmt.Errorf("%s: detach %s: %w", host, id, err)
+	}
+	if r.Phase != phaseDone {
+		return fmt.Errorf("%s: detach %s: %s", host, id, r.Error)
+	}
+	return nil
 }
 
 // run executes one volctl command for pool on host and returns its stdout.

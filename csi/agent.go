@@ -232,22 +232,6 @@ func (a *agent) execute(ctx context.Context, o *unstructured.Unstructured) {
 		a.finish(ctx, o, "", fmt.Errorf("volctl subcommand not allowed: %v", args), 0)
 		return
 	}
-	if a.environment != "" {
-		if pool == "" {
-			a.finish(ctx, o, "", fmt.Errorf("environment host agent requires a pool"), 0)
-			return
-		}
-		// This exact metadata operation checks scope in the helper without
-		// initializing Ceph. check-environment would open the other pool.
-		if args[0] != "locate-zfs-attachment" {
-			check := exec.CommandContext(ctx, a.volctl[0], append(append([]string{}, a.volctl[1:]...), "check-environment", a.environment)...)
-			check.Env = append(os.Environ(), "VOLCTL_SELECT="+pool, "VOLCTL_OWNER="+a.owner, "VOLCTL_ENVIRONMENT="+a.environment)
-			if out, err := check.CombinedOutput(); err != nil {
-				a.finish(ctx, o, "", fmt.Errorf("environment check: %s: %w", strings.TrimSpace(string(out)), err), 0)
-				return
-			}
-		}
-	}
 	for _, x := range args {
 		if !argOK.MatchString(x) {
 			a.finish(ctx, o, "", fmt.Errorf("refused argument %q", x), 0)
@@ -274,6 +258,22 @@ func (a *agent) execute(ctx context.Context, o *unstructured.Unstructured) {
 	if err := a.setStatus(ctx, o, map[string]any{"phase": phaseRunning, "startedAt": time.Now().UTC().Format(time.RFC3339)}); err != nil {
 		log.Printf("%s: %v", o.GetName(), err)
 		return
+	}
+	if a.environment != "" {
+		if pool == "" {
+			a.finish(ctx, o, "", fmt.Errorf("environment host agent requires a pool"), 0)
+			return
+		}
+		// This exact metadata operation checks scope in the helper without
+		// initializing Ceph. check-environment would open the other pool.
+		if args[0] != "locate-zfs-attachment" {
+			check := exec.CommandContext(ctx, a.volctl[0], append(append([]string{}, a.volctl[1:]...), "check-environment", a.environment)...)
+			check.Env = append(os.Environ(), "VOLCTL_SELECT="+pool, "VOLCTL_OWNER="+a.owner, "VOLCTL_ENVIRONMENT="+a.environment)
+			if out, err := check.CombinedOutput(); err != nil {
+				a.finish(ctx, o, "", fmt.Errorf("environment check: %s: %w", strings.TrimSpace(string(out)), err), 0)
+				return
+			}
+		}
 	}
 	guarded := args[0] == "attach" || args[0] == "detach"
 	if guarded {

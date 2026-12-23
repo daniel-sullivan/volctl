@@ -35,6 +35,7 @@ type fakeVol struct {
 }
 
 type fakeHost struct {
+	ceph      bool          // shared inventory, local export state
 	down      bool          // operations fail
 	hung      bool          // operations are never answered
 	loseReply bool          // the next create runs, then the host goes down before answering
@@ -48,6 +49,7 @@ type fakeStorage struct {
 	hosts   map[string]*fakeHost
 	ops     map[string]*fakeOp
 	creates []string // host of every create operation
+	exports []string // attach/detach requests, including failed attempts
 	next    int
 }
 
@@ -119,6 +121,9 @@ func opObject(name, phase string, op *fakeOp) *unstructured.Unstructured {
 func (f *fakeStorage) run(host string, args []string) *fakeOp {
 	op := &fakeOp{host: host, phase: phaseDone}
 	h := f.hosts[host]
+	if args[0] == "attach" || args[0] == "detach" {
+		f.exports = append(f.exports, host+":"+strings.Join(args, " "))
+	}
 	if args[0] == "create" {
 		f.creates = append(f.creates, host)
 	}
@@ -131,6 +136,10 @@ func (f *fakeStorage) run(host string, args []string) *fakeOp {
 	}
 	switch args[0] {
 	case "locate-zfs-attachment":
+		if h.ceph {
+			op.output = "ceph"
+			break
+		}
 		op.output = "missing"
 		if v := h.vols[args[1]]; v != nil && v.host == args[2] && v.state == "in-use" {
 			op.output = "attached"
@@ -138,8 +147,12 @@ func (f *fakeStorage) run(host string, args []string) *fakeOp {
 	case "list":
 		op.delay = h.slowList
 		rows := []vol{}
+		backend := "zfs"
+		if h.ceph {
+			backend = "ceph"
+		}
 		for id, v := range h.vols {
-			rows = append(rows, vol{ID: id, Name: v.name, State: v.state, Host: v.host, Environment: v.environment, Size: defaultSize})
+			rows = append(rows, vol{ID: id, Name: v.name, State: v.state, Host: v.host, Environment: v.environment, Size: defaultSize, Backend: backend})
 		}
 		b, _ := json.Marshal(rows)
 		op.output = string(b)
@@ -181,7 +194,18 @@ func (f *fakeStorage) run(host string, args []string) *fakeOp {
 			dst.vols[args[1]].snaps = append(dst.vols[args[1]].snaps, args[2])
 			r.phase = phaseDone
 		}
-	case "check-environment", "check-received", "show", "attach", "detach", "delete":
+	case "attach", "detach":
+		v := h.vols[args[1]]
+		if v == nil || len(args) < 3 || (v.host != "" && v.host != args[2]) {
+			return fail("wrong attachment: %v", args)
+		}
+		if args[0] == "attach" {
+			v.host, v.state = args[2], "in-use"
+			op.output = nqnPrefix + args[1]
+		} else {
+			v.host, v.state = "", "available"
+		}
+	case "check-environment", "check-received", "show", "delete":
 	default:
 		return fail("unexpected command %v", args)
 	}

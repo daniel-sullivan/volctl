@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -33,6 +34,12 @@ func TestIncusPublishAndUnpublish(t *testing.T) {
 				t.Fatal(err)
 			}
 			server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/attach" {
+					var req incusRequest
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ServingHost != "b" || req.Traddr != "192.0.2.2" {
+						t.Errorf("lost publish context: %+v, %v", req, err)
+					}
+				}
 				mu.Lock()
 				calls = append(calls, r.URL.Path)
 				mu.Unlock()
@@ -48,7 +55,7 @@ func TestIncusPublishAndUnpublish(t *testing.T) {
 			capability := &csi.VolumeCapability{AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}}, AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER}}
 			for i := range tc.consumers {
 				target := filepath.Join(root, string(rune('a'+i)))
-				_, err = n.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{VolumeId: "vol-ab", TargetPath: target, VolumeCapability: capability, PublishContext: map[string]string{"pool": "dev"}})
+				_, err = n.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{VolumeId: "vol-ab", TargetPath: target, VolumeCapability: capability, PublishContext: map[string]string{"pool": "dev", "serving-host": "b", "traddr": "192.0.2.2"}})
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -17,7 +17,8 @@ attachment backend at the same address. An existing port with different attribut
 is refused, not reconfigured. Detach volumes on their original listener before
 moving an owner to a new one. The per-volume owner and per-host NQN checks are unchanged.
 
-Install on a systemd host: `host/install.sh SSH-TARGET POOL ADDR`;
+Install on a systemd host: `host/install.sh SSH-TARGET POOL ADDR OWNER`;
+use the same owner as the agent. Create the POOL/vols dataset before discovery.
 nvmet-tcp loaded at boot; `volctl reconcile` at boot and `volctl reap` every minute
 (systemd units here; cron and an init script elsewhere). Label the host's node
 `yatabe.network/volctl-agent=true` (k3s `node-label`).

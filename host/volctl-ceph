@@ -63,6 +63,20 @@ ceph_newid() {
 	printf '%s\n' "$v"
 }
 
+# A claim's image id comes from its name. rbd create is atomic across hosts, so
+# a retry on another host cannot make a second image for the claim.
+ceph_claim_id() {
+	local sum
+	sum=$(printf '%s/%s' "$OWNER" "$1" | sha256sum) || return 1
+	printf 'vol-%.32s\n' "$sum"
+}
+# No state stamp: the create never finished, so nothing has used the image.
+ceph_unstamped() {
+	local meta
+	meta=$(ceph_rbd image-meta list --format json "$(ceph_image "$1")") || return 1
+	printf '%s\n' "$meta" | jq -se --arg k "$CEPH_STATE_KEY" 'any(.[]; has($k)) | not' >/dev/null
+}
+
 ceph_create_raw() { # VOL RAW_BYTES
 	local v=$1 raw=$2
 	case "$raw" in ''|*[!0-9]*) return 1;; esac
@@ -118,10 +132,20 @@ ceph_create() {
 	[ "$size" -gt 0 ] || die "volume size must be positive"
 	volume_crypto_check || die "encryption key unavailable"
 	raw=$(volume_crypto_raw_size "$size") || die "cannot size encrypted image"
-	v=$(ceph_newid) || die "cannot generate volume id"
-	ceph_create_raw "$v" "$raw" || die "cannot create RBD image"
+	case "${NAME:-}" in
+		pvc-*) v=$(ceph_claim_id "$NAME");;
+		*) v=$(ceph_newid);;
+	esac || die "cannot generate volume id"
+	if ! ceph_create_raw "$v" "$raw"; then
+		# Replace a claim's unfinished image. rbd rm refuses it while another
+		# host still has it mapped.
+		case "${NAME:-}" in pvc-*) ;; *) die "cannot create RBD image";; esac
+		ceph_unstamped "$v" && ceph_rbd rm "$(ceph_image "$v")" && ceph_create_raw "$v" "$raw" ||
+			die "cannot create RBD image $v for $NAME"
+	fi
 	if ! { dev=$(ceph_map "$v") && volume_crypto_format "$v" "$dev" && ceph_unmap "$v" && ceph_stamp_new "$v" "$size"; }; then
-		ceph_unmap "$v" && ceph_rbd rm "$(ceph_image "$v")"
+		# Another host may have finished this claim's image meanwhile.
+		ceph_unmap "$v" && ceph_unstamped "$v" && ceph_rbd rm "$(ceph_image "$v")"
 		die "cannot provision encrypted image $v"
 	fi
 	ceph_log "$v create size=$size"

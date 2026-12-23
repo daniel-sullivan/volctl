@@ -477,8 +477,9 @@ func (s *incusService) detach(ctx context.Context, r incusRequest) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	o := s.attachmentOps()
 	view, backing := s.view(r), filepath.Join(s.root, r.Volume)
-	source, err := s.deviceSource(ctx, r)
+	source, err := o.source(ctx, r)
 	if err != nil {
 		return err
 	}
@@ -488,7 +489,7 @@ func (s *incusService) detach(ctx context.Context, r incusRequest) error {
 		}
 		other := r
 		other.Guest = guest
-		otherSource, err := s.deviceSource(ctx, other)
+		otherSource, err := o.source(ctx, other)
 		if err != nil {
 			return err
 		}
@@ -496,15 +497,15 @@ func (s *incusService) detach(ctx context.Context, r incusRequest) error {
 			return fmt.Errorf("volume is attached to guest %s", guest)
 		}
 	}
-	vm, err := s.node.m.IsMountPoint(view)
-	if err != nil && !os.IsNotExist(err) {
+	vm, err := o.mounted(view)
+	if err != nil {
 		return err
 	}
-	bm, err := s.node.m.IsMountPoint(backing)
-	if err != nil && !os.IsNotExist(err) {
+	bm, err := o.mounted(backing)
+	if err != nil {
 		return err
 	}
-	if source == "" && !vm && !bm && subsystemDir(nqnPrefix+r.Volume) == "" {
+	if source == "" && !vm && !bm && !o.connected(nqnPrefix+r.Volume) {
 		return nil
 	}
 	// Only local state belongs to NodeUnpublish. A reinstall can erase the
@@ -513,21 +514,21 @@ func (s *incusService) detach(ctx context.Context, r incusRequest) error {
 		if source != view {
 			return fmt.Errorf("device has another source")
 		}
-		if err := s.command(ctx, "config", "device", "remove", r.Guest, "volctl-"+r.Volume); err != nil {
+		if err := o.device(ctx, "config", "device", "remove", r.Guest, "volctl-"+r.Volume); err != nil {
 			return err
 		}
 	}
 	if vm {
-		if err := mount.CleanupMountPoint(view, s.node.m, true); err != nil {
+		if err := o.unmount(view); err != nil {
 			return fmt.Errorf("unmount mapped view: %w", err)
 		}
 	}
 	if bm {
-		if err := mount.CleanupMountPoint(backing, s.node.m, true); err != nil {
+		if err := o.unmount(backing); err != nil {
 			return fmt.Errorf("unmount backing: %w", err)
 		}
 	}
-	return s.node.disconnect(nqnPrefix + r.Volume)
+	return o.disconnect(nqnPrefix + r.Volume)
 }
 
 // serveGuest prepares the disk source before the guest starts, then waits for
@@ -606,9 +607,7 @@ func (s *incusService) reconcileDevices(ctx context.Context, guest string, devic
 	return nil
 }
 func (s *incusService) confirmMount(r incusRequest) {
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
-	defer cancel()
-	if err := s.checkConnection(ctx, r); err != nil {
+	if err := s.checkConnection(context.Background(), r); err != nil {
 		log.Printf("guest %s: could not confirm mounted %s: %v", r.Guest, r.Volume, err)
 	}
 }

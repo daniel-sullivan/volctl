@@ -19,7 +19,8 @@ import (
 )
 
 const (
-	// Discovery must fit well inside the provisioner’s 15s RPC budget.
+	// A host that does not answer the probe within this is down. It must fit well
+	// inside the provisioner's 15s RPC budget.
 	probeTimeout = 4 * time.Second
 	mib          = int64(1) << 20
 	defaultSize  = int64(1) << 30
@@ -38,7 +39,6 @@ type controller struct {
 	nodeServer  func(context.Context, string) (string, error)
 	kube        kubernetes.Interface
 	order       []string // backend names, stable iteration order
-	started     time.Time
 	defaultPool string
 	mu          sync.Mutex // volctl locks per host; this keeps create-if-absent atomic across hosts
 	// fenced reports a volume the migrator is moving: attaching it must wait
@@ -74,13 +74,15 @@ func (c *controller) scanPool(pool string) (live, migrated []located, down []str
 			b = c.backends[pool]
 		}
 		wg.Go(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
-			defer cancel()
 			result := &results[i]
 			result.b = b
-			result.volumes, result.err = b.listContext(ctx)
+			// Only this cheap probe has the short deadline: listing a Ceph pool
+			// takes longer the more volumes it holds.
+			ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+			defer cancel()
+			result.kind, result.err = b.ops.run(ctx, b.node, b.name, "locate-zfs-attachment", "vol-0", "nqn.probe")
 			if result.err == nil {
-				result.kind, result.err = b.ops.run(ctx, b.node, b.name, "locate-zfs-attachment", "vol-0", "nqn.probe")
+				result.volumes, result.err = b.list()
 			}
 		})
 	}
@@ -210,8 +212,10 @@ func (c *controller) saveServingHost(ctx context.Context, id, host string) (stri
 
 const placementAnnotation = "volctl.io/create-on"
 
-// The external provisioner names volumes pvc-<UID>. Persist the decision
-// before dispatch so a lost reply cannot send a retry to another host.
+// reserveHost picks the ZFS host for a claim and records it on the claim before
+// anything is created there, so a lost reply cannot send a retry to another host.
+// The external provisioner names volumes pvc-<UID>. Ceph needs no reservation:
+// the agents derive the image id from that name, and the pool refuses a second one.
 func (c *controller) reserveHost(ctx context.Context, name, pool string, chosen *volctl, reachable []*volctl, degraded bool) (*volctl, error) {
 	if c.kube == nil || !strings.HasPrefix(name, "pvc-") {
 		if degraded {
@@ -238,11 +242,6 @@ func (c *controller) reserveHost(ctx context.Context, name, pool string, chosen 
 				}
 			}
 			return nil, status.Errorf(codes.Unavailable, "recorded host %s unavailable", at)
-		}
-		// An older driver might have already attempted this claim. Require
-		// complete discovery before assigning such an unmarked claim.
-		if degraded && !claim.CreationTimestamp.Time.After(c.started) {
-			return nil, status.Error(codes.Unavailable, "need complete inventory for pre-existing claim")
 		}
 		at := pool + "@" + chosen.node
 		patch, _ := json.Marshal(map[string]any{"metadata": map[string]any{"resourceVersion": claim.ResourceVersion, "uid": claim.UID, "annotations": map[string]string{placementAnnotation: at}}})

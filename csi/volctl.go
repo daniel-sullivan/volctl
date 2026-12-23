@@ -45,11 +45,7 @@ func (v *volctl) run(args ...string) (string, error) {
 }
 
 func (v *volctl) list() ([]vol, error) {
-	return v.listContext(context.Background())
-}
-
-func (v *volctl) listContext(ctx context.Context) ([]vol, error) {
-	out, err := v.ops.run(ctx, v.node, v.name, "list", "--json")
+	out, err := v.run("list", "--json")
 	if err != nil {
 		return nil, err
 	}

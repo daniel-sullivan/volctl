@@ -69,6 +69,15 @@ ceph_rbd() {
 	esac
 }
 [ "$(ceph_list --json | jq -r '.[0].id')" = "$v" ]
+ceph_rbd() {
+	[ "$1" = image-meta ] && [ "$5" = "$POOL/$v" ] || return 1
+	stub_meta "$meta"
+}
+[ "$(ceph_list --id "$v" --json | jq -r '.[0].id')" = "$v" ] || die "exact lookup read unrelated images"
+ceph_rbd() { return 2; }
+if ceph_list --id "$v" --json; then die "missing pool looked empty"; fi
+ceph_rbd() { if [ "$1" = list ]; then echo '[]'; else return 2; fi; }
+[ "$(ceph_list --id "$v" --json)" = '[]' ] || die "absent image not recognized"
 
 # The active RBD mapping holds the exclusive lock. Detach must never write
 # image metadata while removing the export and mapping.

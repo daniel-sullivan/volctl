@@ -72,3 +72,30 @@ esac
 		})
 	}
 }
+
+func TestHostFilteredLookup(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	// Allow only an exact read, or the four placement columns on a claim lookup.
+	stub := `#!/bin/sh
+case "$*" in
+ 'list -H -o name pool/vols') echo pool/vols;;
+ 'list -H -t volume -r -d 1 -o name,volctl:owner,volctl:state,volctl:name pool/vols')
+  printf 'pool/vols/vol-aaa\tlocal\tavailable\tpvc-1\npool/vols/vol-bbb\tother\tavailable\tpvc-1\npool/vols/vol-ccc\tlocal\tmigrated\tpvc-2\npool/vols/vol-ddd\tlocal\tin-use\tpvc-3\n';;
+ 'list -H -p -t volume -o name,volsize,'*' pool/vols/vol-aaa')
+  printf 'pool/vols/vol-aaa\t1024\t1\tpersistent\tavailable\t-\tpersistent\t1\t-\tpvc-1\tnew\t-\tlocal\n';;
+ *) echo "unexpected operation: $*" >&2; exit 1;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "zfs"), []byte(stub), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ filter, key, prefix string }{{"--id", "vol-aaa", "["}, {"--claim", "pvc-1", "2\n["}} {
+		cmd := exec.CommandContext(t.Context(), "../host/volctl", "list", tc.filter, tc.key, "--json")
+		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "VOLCTL_CONFIG_FILE="+dir+"/missing", "VOLCTL_POOLS=pool", "VOLCTL_OWNER=local", "VOLCTL_ADDR=127.0.0.1")
+		out, err := cmd.CombinedOutput()
+		if err != nil || !strings.HasPrefix(string(out), tc.prefix) || !strings.Contains(string(out), `"id":"vol-aaa"`) || strings.Contains(string(out), "vol-bbb") {
+			t.Fatalf("%s: %s %v", tc.filter, out, err)
+		}
+	}
+}

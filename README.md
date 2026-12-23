@@ -100,7 +100,20 @@ content sources for all volumes.
 
 Repeat a pool name in the controller's backend list for each host offering that
 pool. The controller chooses the host with the fewest live ZFS volumes, breaking
-ties by node name, and locates that volume on its host for subsequent operations.
+ties by node name. Pending creates count toward placement. Subsequent operations
+look up only the requested volume on each backend. ZFS placement still reads
+the owner, state and claim name of each dataset to find existing claims.
+
+Install the host scripts on all targets before updating agents, controller and
+node images. The updated clients pass filters to `list`. Volume locks are
+shared across pools and projects on the same physical host. Keep their files
+in place while the host is running. Reap and reconcile take the maintenance
+lock exclusively; normal volume operations share it.
+
+On an isolated encrypted test pool, run `bash host/measure-burst.sh HOSTNQN`
+with `VOLCTL_SELECT`, `VOLCTL_OWNER` and `VOLCTL_ENVIRONMENT` set. This creates,
+exports, times and removes batches of 8, 24 and 80 scratch volumes. It measures
+host work only. Check provisioning, scheduling and mounts separately with pods.
 
 - `host/` — volctl itself (POSIX sh), systemd units, installer.
 - `csi/` — volctl-csi, the CSI driver (controller, node and per-host agent modes; see `--help`).
@@ -265,7 +278,7 @@ See [the two-host krbd check](docs/ceph-failover.md).
 
 For both ZFS and Ceph, give each agent permission to `get`
 `volumeattachments` in `storage.k8s.io`. CSI attach and detach operations carry
-the attachment name and UID in annotations. Under the host lock the agent
+the attachment name and UID in annotations. Under the volume lock the agent
 checks that Kubernetes still has that generation and that its deletion state
 matches the request. A late detach cannot remove a replacement export even
 when the new attachment has the same name and initiator NQN.

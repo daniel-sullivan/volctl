@@ -84,6 +84,12 @@ ceph_mapped() {
 		[.[] | select(.pool == $pool and ((.namespace // "") == "") and (.name // .image) == $vol and (.snap == "-" or .snap == "")) | .device]
 		| if length == 0 then "" elif length == 1 then .[0] | select(test("^/dev/rbd[0-9]+$")) else error("multiple RBD mappings") end'
 }
+ceph_report_holder() {
+	ceph_rbd lock ls --format json "$(ceph_image "$1")" | jq -r '
+		.. | objects | select(.locker) | "RBD lock holder: " + (.locker | tostring) + " " + (.address // "unknown")' >&2 || :
+	ceph_rbd status --format json "$(ceph_image "$1")" | jq -r '
+		.watchers[]? | "RBD watcher: " + (.client // "unknown" | tostring) + " " + (.address // "unknown" | tostring)' >&2 || :
+}
 ceph_map() {
 	local dev new=
 	dev=$(ceph_mapped "$1") || return 1
@@ -91,10 +97,7 @@ ceph_map() {
 		# Lock on the initial LUKS header read, not only on writes. A lock held
 		# elsewhere is an error; don't wait forever while holding the host lock.
 		if ! dev=$(ceph_rbd device map --device-type krbd --options noshare,exclusive,lock_on_read,lock_timeout=20 "$(ceph_image "$1")"); then
-			# RBD status reports watchers; it does not establish which watcher is
-			# the lock holder. Do not fence a potentially live client.
-			ceph_rbd status --format json "$(ceph_image "$1")" | jq -r '.watchers[]? | "RBD watcher: " + (.client // "unknown" | tostring) + " " + (.address // "unknown" | tostring)' >&2 || :
-			ceph_rbd lock ls --format json "$(ceph_image "$1")" | jq -r '.[]? | "RBD lock holder: " + (.locker // "unknown") + " " + (.address // "unknown")' >&2 || :
+			ceph_report_holder "$1"
 			return 1
 		fi
 		new=1
@@ -103,7 +106,7 @@ ceph_map() {
 	case "${dev#/dev/rbd}" in ''|*[!0-9]*) return 1;; esac
 	[ -b "$dev" ] || return 1
 	if ! dd if="$dev" of=/dev/null bs=512 count=1 2>/dev/null; then
-		ceph_rbd lock ls --format json "$(ceph_image "$1")" >&2 || :
+		ceph_report_holder "$1"
 		if [ -n "$new" ]; then ceph_rbd device unmap --device-type krbd "$dev" || :; fi
 		return 1
 	fi
@@ -180,14 +183,27 @@ ceph_publish() {
 	return 1
 }
 ceph_deactivate() { nvmet_unpublish "$1" && volume_crypto_close "$1" && ceph_unmap "$1"; }
+# Incus initiators run on the same physical host. Removing a configfs
+# export disconnects controllers even if their filesystem is mounted.
+ceph_retire_generation() {
+	local path current target
+	target=$(nqn "$1") || return 1
+	for path in /sys/class/nvme/nvme*/subsysnqn; do
+		[ -e "$path" ] || continue
+		current=$(cat "$path") || return 1
+		[ "$current" != "$target" ] || return 1
+	done
+	ceph_deactivate "$1"
+}
 ceph_generation_file() { printf '%s/%s/%s/%s\n' "${VOLCTL_ATTACHMENT_DIR:-/run/volctl/attachments}" "$OWNER" "$POOL" "$1"; }
 ceph_reconcile_attachment() {
 	local v=$1 expected_uid=$2 expected_host=$3 record uid h
+	[ -n "$guarded" ] && ceph_valid_vol "$v" || die "invalid reconciliation request"
 	record=$(ceph_generation_file "$v")
 	[ -f "$record" ] || return 0
 	read -r uid h <"$record" || die "invalid attachment record"
 	[ "$uid" = "$expected_uid" ] && [ "$h" = "$expected_host" ] || die "attachment record changed"
-	ceph_deactivate "$v" || die "old attachment $v remains in use; cannot clean up"
+	ceph_retire_generation "$v" || die "old attachment $v remains in use; cannot clean up"
 	rm -f "$record" || die "cannot clear attachment generation"
 }
 ceph_attach() {
@@ -202,9 +218,10 @@ ceph_attach() {
 		record=$(ceph_generation_file "$v")
 		old=$(cut -d ' ' -f 1 "$record" 2>/dev/null || :)
 		if [ "$old" != "$ATTACHMENT_UID" ]; then
-			ceph_deactivate "$v" || die "old attachment $v remains in use; cannot replace"
+			ceph_retire_generation "$v" || die "old attachment $v remains in use; cannot replace"
 			mkdir -p "${record%/*}" || die "cannot create attachment state directory"
-			printf '%s %s\n' "$ATTACHMENT_UID" "$h" >"$record" || die "cannot record attachment generation"
+			printf '%s %s\n' "$ATTACHMENT_UID" "$h" >"${record%/*}/.$v.tmp" &&
+				mv -f "${record%/*}/.$v.tmp" "$record" || die "cannot record attachment generation"
 		fi
 	fi
 	if ! (ceph_publish "$v" "$h"); then
@@ -224,7 +241,11 @@ ceph_detach() {
 	for acl in "$s"/allowed_hosts/*; do
 		if [ -L "$acl" ] && [ -n "$expected" ] && [ "${acl##*/}" != "$expected" ]; then die "$v is attached to another host"; fi
 	done
-	ceph_deactivate "$v" || die "cannot detach $v; attachment retained"
+	if [ -n "${guarded:-}" ]; then
+		ceph_retire_generation "$v" || die "cannot detach $v; attachment retained"
+	else
+		ceph_deactivate "$v" || die "cannot detach $v; attachment retained"
+	fi
 	[ -z "${record:-}" ] || rm -f "$record" || die "cannot clear attachment generation"
 	ceph_log "$v detach"
 }

@@ -225,20 +225,31 @@ the Ceph monitors before upgrading volctl. A host away for longer than a year
 must be reinstalled before returning. The project's Ceph client needs
 `mon 'profile rbd'` and pool-scoped `osd 'profile rbd pool=<pool>'`.
 Kubernetes' unhealthy-node eviction and force-detach can initiate recovery.
+When the attachment is deleting, the controller submits a detach. The agent
+acknowledges it before waiting on the host lock. After four seconds of silence
+on a shared Ceph pool, the controller re-reads the operation and cancels it
+only if still unclaimed (UID and resource version preconditions). API errors,
+conflicts and failed detach replies require retry. Cancellation allows the
+external-attacher to finish deleting the old attachment.
 A replacement krbd map waits while the old lock holder has a watch; after its
 watch expires krbd blocklists that client before breaking the lock. StatefulSets
 need Kubernetes' out-of-service procedure or their own node remediation.
 Local ZFS volumes wait for their original host.
 
 Each new mapping uses krbd's `noshare` option so fencing one volume does not
-fence another. Existing mappings retain their old client until detached: on
+fence another. Existing mappings retain their old client until detached. Before upgrading
+the controller, cycle **all** legacy mappings, including singletons. On
 each physical host, inspect `client_id`, `client_addr`, `pool`, and `name` in
 each directory under `/sys/bus/rbd/devices/`; mappings with the same client ID
 share a client. Restart their pods one at a time to detach and remap them,
 then check that their client IDs differ. Agents need list and get access to
 VolumeAttachments and must see the host's `/run/volctl/attachments` directory
 at `--attachment-dir` (the default for a physical-host service); the host
-scripts and agent must be upgraded together.
+scripts and agent must be upgraded together. Use a host directory outside any
+service's removable RuntimeDirectory. For containerized agents, bind-mount the
+host directory at this path. Every 15 seconds the agent checks for obsolete
+UIDs, rechecks under the host lock, and retries busy devices on the next pass.
+See [the two-host krbd check](docs/ceph-failover.md).
 
 For both ZFS and Ceph, give each agent permission to `get`
 `volumeattachments` in `storage.k8s.io`. CSI attach and detach operations carry

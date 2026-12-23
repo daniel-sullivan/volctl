@@ -103,3 +103,50 @@ prior_map=/dev/rbd1
 if trace=$(ceph_publish "$v" "$host"); then die "failed open accepted"; fi
 [ "$trace" = 'unpublish
 close' ] || die "pre-existing mapping was removed: $trace"
+
+# One image per claim, whichever host retries. The pool is a directory: an image
+# is a file holding its metadata, and rm fails while it is mapped.
+. "$(dirname "$0")/volctl-ceph" # drop the stubs above
+pool=$(mktemp -d)
+trap 'rm -rf -- "$pool"' EXIT
+ceph_rbd() {
+	case "$1 $2" in
+		'create --size') eval "img=\${$#}"; (set -C; printf '{}\n' >"$pool/${img##*/}") 2>/dev/null;;
+		'image-meta list') cat "$pool/${5##*/}";;
+		'image-meta set') stub_meta "$(printf '%s' "$5" | jq -c .)" >"$pool/${3##*/}";;
+		rm\ *) [ ! -e "$pool/mapped" ] && rm "$pool/${2##*/}";;
+		*) return 1;;
+	esac
+}
+claim_name=pvc-11111111-2222-3333-4444-555555555555
+parse_opts() { NAME=$claim_name; CLASS=persistent; LIFECYCLE=persistent; }
+require_environment() { :; }
+volume_crypto_check() { :; }
+volume_crypto_raw_size() { printf '%s\n' $(($1 + 16777216)); }
+volume_crypto_format() { [ "$format_ok" = yes ]; }
+ceph_map() { printf '%s\n' /dev/rbd1; }
+ceph_unmap() { :; }
+images() { ls "$pool" | grep -c '^vol-'; }
+
+# The first host dies between create and stamp: a retry replaces the image.
+format_ok=yes
+claim=$(ceph_claim_id "$claim_name")
+ceph_valid_vol "$claim"
+printf '{}\n' >"$pool/$claim"
+[ "$(ceph_create 1M)" = "$claim" ]
+[ "$(images)" = 1 ]
+# A retry after the stamp, before the caller saw the volume, creates nothing.
+before=$(cat "$pool/$claim")
+if (ceph_create 1M) >/dev/null 2>&1; then die 'second image for one claim'; fi
+[ "$(images)" = 1 ] && [ "$(cat "$pool/$claim")" = "$before" ]
+# An unfinished image still mapped elsewhere is left alone.
+printf '{}\n' >"$pool/$claim"
+: >"$pool/mapped"
+if (ceph_create 1M) >/dev/null 2>&1; then die 'took over a mapped image'; fi
+[ "$(cat "$pool/$claim")" = '{}' ]
+rm "$pool/mapped"
+# A failed create leaves nothing behind.
+rm "$pool/$claim"
+format_ok=no
+if (ceph_create 1M) >/dev/null 2>&1; then die 'failed format accepted'; fi
+[ ! -e "$pool/$claim" ]

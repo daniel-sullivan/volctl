@@ -18,7 +18,7 @@ is refused, not reconfigured. Detach volumes on their original listener before
 moving an owner to a new one. The per-volume owner and per-host NQN checks are unchanged.
 
 Install on a systemd host: `host/install.sh SSH-TARGET POOL ADDR OWNER`;
-use the same owner as the agent. Create the POOL/vols dataset before discovery.
+use the same owner as the agent. A pool without its `POOL/vols` dataset lists as empty.
 nvmet-tcp loaded at boot; `volctl reconcile` at boot and `volctl reap` every minute
 (systemd units here; cron and an init script elsewhere). Label the host's node
 `yatabe.network/volctl-agent=true` (k3s `node-label`).
@@ -29,6 +29,13 @@ them against the host's `/usr/sbin/volctl` and writes the result to the object's
 an admission policy let each agent answer only its own node's operations. The controller asks
 every pool where a volume lives and gives the node that pool's NVMe/TCP address. StorageClasses
 pick a pool with `parameters.pool` (default `--default-pool`).
+
+A host that does not answer within four seconds counts as down. New volumes go to the hosts
+that answer. For a ZFS pool on several hosts the controller first records the chosen host on the
+claim (`volctl.io/create-on`), so a retry goes to that host and waits for it rather than create a
+second volume elsewhere. Ceph names a claim's image after the claim, so any host can finish an
+interrupted create. A volume on a down ZFS host can't be attached, detached or deleted until
+that host is back; a guest's own mounts can always be removed.
 
 Moving a volume to another pool: `kubectl annotate pvc NAME volctl.yatabe.network/pool=POOL`.
 The migrator (in the controller) pre-copies while the workload runs (zfs send streamed agent to

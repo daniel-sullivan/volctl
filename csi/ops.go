@@ -143,7 +143,14 @@ func (c *opClient) run(ctx context.Context, host, pool string, args ...string) (
 	if err != nil {
 		return "", err
 	}
-	defer c.remove(name)
+	defer func() {
+		if args[0] == "list" || args[0] == "locate-zfs-attachment" {
+			// Cleanup can outlive the probe deadline; do not hold the controller lock for it.
+			go c.remove(name)
+		} else {
+			c.remove(name)
+		}
+	}()
 	r, err := c.wait(ctx, name)
 	if err != nil {
 		return "", fmt.Errorf("%s: volctl %s: %w (is volctl-agent on %s running?)", host, strings.Join(args, " "), err, host)

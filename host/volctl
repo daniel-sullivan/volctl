@@ -44,6 +44,7 @@
 #             | ttl:<N>[m|h|d]  (deleted once expired AND detached)
 # Volume ids: vol-xxxxxxxx.  Subsystem NQN: $NQN_PREFIX:<vol-id>, e.g. nqn.2026-12.network.yatabe:vol-1a2b3c4d.
 
+AGENT_OWNER=${VOLCTL_OWNER:-}
 CONFIG_FILE=${VOLCTL_CONFIG_FILE:-/etc/volctl.conf}
 [ -r "$CONFIG_FILE" ] && . "$CONFIG_FILE"
 POOLS=${VOLCTL_POOLS:-${VOLCTL_POOL:-}}
@@ -68,7 +69,7 @@ P=volctl             # ZFS user-property namespace
 die() { echo "volctl: $*" >&2; exit 1; }
 now() { date +%s; }
 
-OWNER=${VOLCTL_OWNER:-}
+OWNER=${AGENT_OWNER:-${VOLCTL_OWNER:-}}
 case "$OWNER" in ''|-*|*-|*--*|*[!a-z0-9-]*) die "set VOLCTL_OWNER to a valid cluster owner";; esac
 ENVIRONMENT=
 CEPH_SCOPE=
@@ -242,7 +243,14 @@ nvmet_publish() { # vol host — idempotent
 	allow_host "$h"
 	nvmet_up
 	nvmet_other_port "$v" && die "volume exported on another port"
-	published "$v" && exported=1
+	local acl s=$NVMET/subsystems/$(nqn "$v")
+	if [ -d "$s" ]; then
+		[ "$(cat "$s/attr_allow_any_host")" = 0 ] || die "unexpected unrestricted export"
+		for acl in "$s"/allowed_hosts/*; do
+			if [ -L "$acl" ] && [ "$(basename "$acl")" != "$h" ]; then die "export has another initiator"; fi
+		done
+		exported=1
+	fi
 	dev=$(zvol_device "$v") || die "zvol device did not appear"
 	if [ -n "$ENVIRONMENT" ]; then
 		volume_crypto_verify "$v" "$dev" || die "wrong key or invalid LUKS2 volume"
@@ -345,6 +353,14 @@ cmd_create() {
 	SIZE=$1; shift 2>/dev/null; [ -n "$SIZE" ] || die "usage: create SIZE [opts]"
 	local REQUEST_ENV= v raw dev
 	parse_opts "$@"; require_environment "$REQUEST_ENV"; init_root
+	# Check under the host lock, including retries that raced a previous create.
+	case "$NAME" in pvc-*)
+		local rows
+		rows=$(vol_rows) || die "cannot list volumes"
+		if printf '%s\n' "$rows" | awk -F'|' -v claim="$NAME" '$10==claim {found=1} END {exit !found}'; then
+			die "claim already exists; refresh the inventory"
+		fi ;;
+	esac
 	v=$(newid)
 	if [ -n "$ENVIRONMENT" ]; then
 		volume_crypto_check || die "encryption key unavailable"
@@ -390,22 +406,37 @@ cmd_attach() {
 }
 
 cmd_detach() {
-	local v=$1; need_vol "$v"
+	local v=$1 expected=$2 h acl; need_vol "$v"
+	h=$(zfs get -H -o value "$P:host" "$VOLROOT/$v") || die "cannot read attachment"
+	[ "$h" != - ] || h=
+	if [ -n "$expected" ]; then
+		[ -z "$h" ] || [ "$h" = "$expected" ] || return 0
+		for acl in "$NVMET/subsystems/$(nqn "$v")"/allowed_hosts/*; do
+			if [ -L "$acl" ] && [ "$(basename "$acl")" != "$expected" ]; then return 0; fi
+		done
+	fi
 	nvmet_unpublish "$v" || die "cannot unpublish $v"
 	[ -z "$ENVIRONMENT" ] || volume_crypto_close "$v" || die "cannot close encrypted volume"
-	local h; h=$(prop "$v" host)
-	setp "$v" state=available host= attached= detached="$(now)"
+	setp "$v" state=available host= attached= detached="$(now)" || die "cannot clear attachment"
 	event "$v" detach "host=$h"
 }
 
 cmd_delete() {
 	local v=$1; shift 2>/dev/null; parse_opts "$@"; need_vol "$v"
 	if nvmet_other_port "$v"; then die "$v is exported on a different NVMe port"; fi
-	if [ -n "$(prop "$v" host)" ] || published "$v"; then
+	local h state
+	h=$(zfs get -H -o value "$P:host" "$VOLROOT/$v") || die "cannot read attachment"
+	state=$(zfs get -H -o value "$P:state" "$VOLROOT/$v") || die "cannot read volume state"
+	if [ "$h" != - ] || [ "$state" = in-use ]; then
 		[ -n "$FORCE" ] || die "$v is attached; detach first or use --force"
+	fi
+	# The export may predate the attachment record if attach was interrupted.
+	if [ -d "$NVMET/subsystems/$(nqn "$v")" ]; then
 		nvmet_unpublish "$v" || die "cannot unpublish $v"
 	fi
 	[ -z "$ENVIRONMENT" ] || volume_crypto_close "$v" || die "cannot close encrypted volume"
+	# Wait for udev to finish probing the backing device after mapper removal.
+	if command -v udevadm >/dev/null; then udevadm settle -t 10 || die "block device events still pending"; fi
 	zfs destroy -r "$VOLROOT/$v" || die "zfs destroy failed (dependent clones?)"
 	event "$v" delete "${FORCE:+forced}"
 }
@@ -440,6 +471,14 @@ age() { # seconds -> 5s/12m/3h/4d
 # state as shown: in-use | available | orphaned (never/no longer attached delete-on-detach) | expired
 vol_rows() { # vol|size|used|class|state|host|lifecycle|created|expires|name|origin|environment
 	local t rows; t=$(now)
+	# A fresh pool has no volumes dataset until its first create. Distinguish
+	# that case from a missing pool or a failed volume inventory.
+	local root
+	if ! root=$(LC_ALL=C zfs list -H -o name "$VOLROOT" 2>&1); then
+		if [ "$root" = "cannot open '$VOLROOT': dataset does not exist" ] &&
+			zfs list -H -o name "$POOL" >/dev/null; then return 0; fi
+		echo "$root" >&2; return 1
+	fi
 	rows=$(zfs list -H -p -t volume -r -d 1 -o name,volsize,used,$P:class,$P:state,$P:host,$P:lifecycle,$P:created,$P:expires,$P:name,$P:origin,$P:environment,$P:owner "$VOLROOT") || return 1
 	[ -n "$rows" ] || return 0
 	printf '%s\n' "$rows" | tr '\t' '|' |

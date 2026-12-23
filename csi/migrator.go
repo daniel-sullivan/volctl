@@ -45,6 +45,7 @@ const (
 	annPool       = annPrefix + "pool"
 	annCurrent    = annPrefix + "current-pool"
 	annPhase      = annPrefix + "migration-phase"
+	annFrom       = annPrefix + "migration-from"
 	annTo         = annPrefix + "migration-to"
 	annSnap       = annPrefix + "migration-snapshot"
 	annStarted    = annPrefix + "migration-started"
@@ -231,7 +232,7 @@ func (m *migrator) reconcile(ctx context.Context, key string) error {
 		}
 		snap := "mig-" + time.Now().UTC().Format("20060102150405")
 		m.rec.Eventf(pvc, corev1.EventTypeNormal, "MigrationStarted", "moving %s from %s to %s; copying while the workload runs", id, cur, want)
-		if err := m.patch(pvc, map[string]*string{annPhase: sp(phaseCopying), annTo: sp(want), annSnap: sp(snap),
+		if err := m.patch(pvc, map[string]*string{annPhase: sp(phaseCopying), annFrom: sp(cur), annTo: sp(want), annSnap: sp(snap),
 			annStarted: sp(time.Now().UTC().Format(time.RFC3339)), annError: nil}); err != nil {
 			return err
 		}
@@ -242,7 +243,7 @@ func (m *migrator) reconcile(ctx context.Context, key string) error {
 		if want != to { // annotation removed or changed before the switch: cancel
 			_, _ = l.b.run("unsnap", id, a[annSnap]+"-1")
 			m.rec.Eventf(pvc, corev1.EventTypeNormal, "MigrationCancelled", "move of %s to %s cancelled; it stays on %s", id, to, cur)
-			return m.patch(pvc, map[string]*string{annPhase: nil, annTo: nil, annSnap: nil, annStarted: nil})
+			return m.patch(pvc, map[string]*string{annPhase: nil, annFrom: nil, annTo: nil, annSnap: nil, annStarted: nil})
 		}
 		return m.copying(ctx, key, pvc, id, l.b, m.c.migrationBackend(to), a[annSnap])
 	case phaseFenced:
@@ -341,7 +342,7 @@ func (m *migrator) fence(ctx context.Context, key string, pvc *corev1.Persistent
 		if time.Now().After(deadline) {
 			m.rec.Eventf(pvc, corev1.EventTypeWarning, "MigrationAborted", "%s did not detach within %s; unfenced, still on %s", id, detachTimeout, src.name)
 			_ = m.release(ctx, pvc)
-			return m.patch(pvc, map[string]*string{annPhase: nil, annTo: nil, annSnap: nil, annStarted: nil,
+			return m.patch(pvc, map[string]*string{annPhase: nil, annFrom: nil, annTo: nil, annSnap: nil, annStarted: nil,
 				annError: sp("volume did not detach; migration aborted")})
 		}
 		time.Sleep(3 * time.Second)
@@ -359,27 +360,9 @@ func (m *migrator) switchOver(ctx context.Context, pvc *corev1.PersistentVolumeC
 	if dst == nil {
 		return m.fail(pvc, phaseSwitch, fmt.Errorf("unknown pool %s", to))
 	}
-	// the source is whichever other pool holds a copy with our snapshots
-	var src *volctl
-	for _, agents := range m.c.servers {
-		for _, b := range agents {
-			if b == dst {
-				continue
-			}
-			ss, err := snapsOf(b, id)
-			if err != nil {
-				return m.fail(pvc, phaseSwitch, err)
-			}
-			if contains(ss, snap+"-1") || contains(ss, snap+"-2") {
-				if src != nil {
-					return m.fail(pvc, phaseSwitch, fmt.Errorf("multiple sources for %s", id))
-				}
-				src = b
-			}
-		}
-	}
-	if src == nil {
-		return m.fail(pvc, phaseSwitch, fmt.Errorf("no source copy with @%s-1", snap))
+	src := m.c.migrationBackend(pvc.Annotations[annFrom])
+	if src == nil || src == dst {
+		return m.fail(pvc, phaseSwitch, fmt.Errorf("invalid migration source %q", pvc.Annotations[annFrom]))
 	}
 	sv, err := find(src, id)
 	if err != nil {
@@ -403,6 +386,9 @@ func (m *migrator) switchOver(ctx context.Context, pvc *corev1.PersistentVolumeC
 	var n int64
 	final := snap + "-2"
 	if sv.State != stateMigrated {
+		if !contains(ss, snap+"-1") || !contains(ds, snap+"-1") {
+			return m.fail(pvc, phaseSwitch, fmt.Errorf("missing migration base for %s", id))
+		}
 		if dv.State != stateMigrated {
 			return m.fail(pvc, phaseSwitch, fmt.Errorf("both copies live for %s", id))
 		}
@@ -443,7 +429,7 @@ func (m *migrator) switchOver(ctx context.Context, pvc *corev1.PersistentVolumeC
 	started, _ := time.Parse(time.RFC3339, pvc.Annotations[annStarted])
 	summary := fmt.Sprintf("%s@%s -> %s@%s at %s (final %s, %s total)", src.name, src.node, dst.name, dst.node,
 		time.Now().UTC().Format(time.RFC3339), human(n), time.Since(started).Round(time.Second))
-	if err := m.patch(pvc, map[string]*string{annPhase: nil, annTo: nil, annSnap: nil, annStarted: nil,
+	if err := m.patch(pvc, map[string]*string{annPhase: nil, annFrom: nil, annTo: nil, annSnap: nil, annStarted: nil,
 		annCurrent: sp(dst.name + "@" + dst.node), annLast: sp(summary), annError: nil}); err != nil {
 		return err
 	}

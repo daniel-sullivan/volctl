@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,7 +25,7 @@ import (
 
 const (
 	// A host that does not answer the probe within this is down. It must fit well
-	// inside the provisioner's 15s RPC budget.
+	// inside the provisioner's 10s RPC budget.
 	probeTimeout = 4 * time.Second
 	mib          = int64(1) << 20
 	defaultSize  = int64(1) << 30
@@ -40,10 +43,14 @@ type controller struct {
 	servers      map[string]map[string]*volctl // pool -> physical agent -> backend
 	nodeServer   func(context.Context, string) (string, error)
 	kube         kubernetes.Interface
+	pvs          corelisters.PersistentVolumeLister
+	claims       cache.Indexer
 	order        []string // backend names, stable iteration order
 	defaultPool  string
 	cephFailover bool
-	mu           sync.Mutex // volctl locks per host; this keeps create-if-absent atomic across hosts
+	mu           keyedLocks
+	placement    sync.Mutex
+	pending      map[*volctl]int
 	// fenced reports a volume the migrator is moving: attaching it must wait
 	fenced func(volID string) (bool, string)
 }
@@ -54,7 +61,7 @@ type located struct {
 }
 
 // scanPool lists each independent ZFS host and deduplicates shared Ceph pools.
-func (c *controller) scanPool(ctx context.Context, pool string) (live, migrated []located, down []string, reachable []*volctl, cephSeen bool) {
+func (c *controller) scanPool(ctx context.Context, pool string, q volumeQuery, counts map[string]int) (live, migrated []located, down []string, reachable []*volctl, cephSeen bool) {
 	nodes := make([]string, 0, len(c.servers[pool]))
 	for node := range c.servers[pool] {
 		nodes = append(nodes, node)
@@ -66,6 +73,7 @@ func (c *controller) scanPool(ctx context.Context, pool string) (live, migrated 
 	type inventory struct {
 		b       *volctl
 		volumes []vol
+		count   int
 		kind    string
 		err     error
 	}
@@ -85,7 +93,7 @@ func (c *controller) scanPool(ctx context.Context, pool string) (live, migrated 
 			result.kind, result.err = b.ops.run(probe, b.node, b.name, "locate-zfs-attachment", "vol-0", "nqn.probe")
 			cancel()
 			if result.err == nil {
-				result.volumes, result.err = b.listContext(ctx)
+				result.volumes, result.count, result.err = b.listContext(ctx, q)
 			}
 			results <- result
 		}()
@@ -111,6 +119,9 @@ func (c *controller) scanPool(ctx context.Context, pool string) (live, migrated 
 			continue
 		}
 		reachable = append(reachable, b)
+		if counts != nil {
+			counts[b.node] = result.count
+		}
 		if strings.TrimSpace(kind) == "ceph" {
 			if cephSeen {
 				continue
@@ -131,12 +142,12 @@ func (c *controller) scanPool(ctx context.Context, pool string) (live, migrated 
 	return
 }
 
-func (c *controller) scan(ctx context.Context) (live, migrated []located, down []string) {
+func (c *controller) scan(ctx context.Context, id string) (live, migrated []located, down []string) {
 	for _, pool := range c.order {
 		if ctx.Err() != nil {
 			return nil, nil, nil
 		}
-		l, m, d, _, _ := c.scanPool(ctx, pool)
+		l, m, d, _, _ := c.scanPool(ctx, pool, volumeQuery{id: id}, nil)
 		live = append(live, l...)
 		migrated = append(migrated, m...)
 		down = append(down, d...)
@@ -144,22 +155,22 @@ func (c *controller) scan(ctx context.Context) (live, migrated []located, down [
 	return
 }
 
-// locate finds the live copy of a volume by predicate. nil with no error means it exists on
+// locate finds the live copy of a volume by ID. nil with no error means it exists on
 // no backend (all reachable). Two live copies is a failed migration hand-over: refuse to guess.
-func (c *controller) locate(ctx context.Context, pred func(vol) bool) (*located, []located, error) {
-	live, migrated, down := c.scan(ctx)
+func (c *controller) locate(ctx context.Context, id string) (*located, []located, error) {
+	live, migrated, down := c.scan(ctx, id)
 	if err := ctx.Err(); err != nil {
 		return nil, nil, status.FromContextError(err).Err()
 	}
 	var found []located
 	for _, l := range live {
-		if pred(l.v) {
+		if l.v.ID == id {
 			found = append(found, l)
 		}
 	}
 	var old []located
 	for _, l := range migrated {
-		if pred(l.v) {
+		if l.v.ID == id {
 			old = append(old, l)
 		}
 	}
@@ -206,7 +217,15 @@ func (c *controller) attachment(ctx context.Context, id, node string, publish bo
 		if owner != node && (publish && !reserved || !publish && va.DeletionTimestamp == nil) {
 			continue
 		}
-		pv, err := c.kube.CoreV1().PersistentVolumes().Get(ctx, *va.Spec.Source.PersistentVolumeName, metav1.GetOptions{})
+		// A reused PV name can still map to its old handle in the informer.
+		// Publish can retry a miss, but unpublish treats absence as success.
+		pvName := *va.Spec.Source.PersistentVolumeName
+		if publish && c.pvs != nil {
+			if pv, err := c.pvs.Get(pvName); err == nil && pv.Spec.CSI != nil && pv.Spec.CSI.VolumeHandle != id {
+				continue
+			}
+		}
+		pv, err := c.kube.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{})
 		if err != nil {
 			return nil, err
 		}
@@ -268,6 +287,24 @@ func (c *controller) saveServingHost(ctx context.Context, va *storagev1.VolumeAt
 	return host, err
 }
 
+// Count in-flight reservations too. Otherwise a simultaneous burst sees
+// identical counts and sends every new claim to the first host.
+func (c *controller) chooseHost(reachable []*volctl, counts map[string]int) (*volctl, func()) {
+	c.placement.Lock()
+	defer c.placement.Unlock()
+	if c.pending == nil {
+		c.pending = make(map[*volctl]int)
+	}
+	var b *volctl
+	for _, candidate := range reachable {
+		if b == nil || counts[candidate.node]+c.pending[candidate] < counts[b.node]+c.pending[b] {
+			b = candidate
+		}
+	}
+	c.pending[b]++
+	return b, func() { c.placement.Lock(); c.pending[b]--; c.placement.Unlock() }
+}
+
 const placementAnnotation = "volctl.io/create-on"
 
 // reserveHost picks the ZFS host for a claim and records it on the claim before
@@ -281,12 +318,12 @@ func (c *controller) reserveHost(ctx context.Context, name, pool string, chosen 
 		}
 		return chosen, nil
 	}
-	claims, err := c.kube.CoreV1().PersistentVolumeClaims("").List(ctx, metav1.ListOptions{})
+	claims, err := c.claimsByName(ctx, name)
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "find claim: %v", err)
 	}
-	for i := range claims.Items {
-		claim := &claims.Items[i]
+	for i := range claims {
+		claim := &claims[i]
 		if "pvc-"+string(claim.UID) != name {
 			continue
 		}
@@ -310,6 +347,26 @@ func (c *controller) reserveHost(ctx context.Context, name, pool string, chosen 
 		return chosen, nil
 	}
 	return nil, status.Errorf(codes.Unavailable, "no claim found for %s", name)
+}
+
+func (c *controller) claimsByName(ctx context.Context, name string) ([]corev1.PersistentVolumeClaim, error) {
+	if c.claims != nil {
+		matches, err := c.claims.ByIndex("claimName", name)
+		if err != nil || len(matches) != 1 {
+			return nil, fmt.Errorf("no unique claim for %s in cache: %v", name, err)
+		}
+		ref := matches[0].(*corev1.PersistentVolumeClaim)
+		claim, err := c.kube.CoreV1().PersistentVolumeClaims(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return []corev1.PersistentVolumeClaim{*claim}, nil
+	}
+	list, err := c.kube.CoreV1().PersistentVolumeClaims("").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return list.Items, nil
 }
 
 func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
@@ -351,17 +408,15 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 		return nil, status.Errorf(codes.InvalidArgument, "invalid encryption environment %q", environment)
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	defer c.mu.lock("claim:" + name)()
 	// An unreachable ZFS host could contain an earlier attempt.
-	live, _, down, reachable, shared := c.scanPool(ctx, pool)
+	counts := map[string]int{}
+	live, _, down, reachable, shared := c.scanPool(ctx, pool, volumeQuery{claim: name}, counts)
 	if err := ctx.Err(); err != nil {
 		return nil, status.FromContextError(err).Err()
 	}
 	var existing *located
-	counts := map[string]int{}
 	for _, l := range live {
-		counts[l.b.node]++
 		if l.v.Name == name {
 			if existing != nil {
 				return nil, status.Errorf(codes.FailedPrecondition, "%s exists on multiple hosts", name)
@@ -370,20 +425,7 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 			existing = &copy
 		}
 	}
-	b = nil
-	for _, candidate := range reachable {
-		if b == nil || counts[candidate.node] < counts[b.node] {
-			b = candidate
-		}
-	}
-	if existing == nil && !shared && len(c.servers[pool]) > 1 && b != nil {
-		var err error
-		b, err = c.reserveHost(ctx, name, pool, b, reachable, len(down) > 0)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if b == nil {
+	if len(reachable) == 0 {
 		return nil, status.Errorf(codes.Unavailable, "pool %s has no reachable agent: %v", pool, down)
 	}
 	if existing != nil {
@@ -395,9 +437,18 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 		}
 		return &csi.CreateVolumeResponse{Volume: &csi.Volume{VolumeId: existing.v.ID, CapacityBytes: existing.v.Size}}, nil
 	}
+	b, release := c.chooseHost(reachable, counts)
+	defer release()
+	if !shared && len(c.servers[pool]) > 1 {
+		var err error
+		b, err = c.reserveHost(ctx, name, pool, b, reachable, len(down) > 0)
+		if err != nil {
+			return nil, err
+		}
+	}
 	// persistent lifecycle for both classes: Kubernetes decides when a volume is deleted
 	args := environmentArgs([]string{"create", strconv.FormatInt(size, 10), "--class", class, "--lifecycle", "persistent", "--name", name}, environment)
-	id, err := b.run(args...)
+	id, err := b.ops.run(ctx, b.node, b.name, args...)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -412,9 +463,8 @@ func (c *controller) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequ
 	if !validID(id) {
 		return &csi.DeleteVolumeResponse{}, nil // not ours / never existed
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	l, old, err := c.locate(ctx, func(v vol) bool { return v.ID == id })
+	defer c.mu.lock(id)()
+	l, old, err := c.locate(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -447,9 +497,8 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 			return nil, status.Errorf(codes.Unavailable, "%s: %s; attach waits until the move finishes", id, why)
 		}
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	l, _, err := c.locate(ctx, func(v vol) bool { return v.ID == id })
+	defer c.mu.lock(id)()
+	l, _, err := c.locate(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -490,9 +539,8 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 	if !validID(id) {
 		return &csi.ControllerUnpublishVolumeResponse{}, nil
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	l, _, err := c.locate(ctx, func(v vol) bool { return v.ID == id })
+	defer c.mu.lock(id)()
+	l, _, err := c.locate(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -538,7 +586,7 @@ func (c *controller) ValidateVolumeCapabilities(ctx context.Context, req *csi.Va
 	if !validID(req.GetVolumeId()) {
 		return nil, status.Error(codes.InvalidArgument, "invalid volume id")
 	}
-	l, _, err := c.locate(ctx, func(v vol) bool { return v.ID == req.GetVolumeId() })
+	l, _, err := c.locate(ctx, req.GetVolumeId())
 	if err != nil {
 		return nil, err
 	}

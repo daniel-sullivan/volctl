@@ -18,6 +18,7 @@ jobs:
       - run: sudo apt-get install -y --no-install-recommends cryptsetup-bin
       - run: sh -n host/volctl-crypto && sh host/test-volctl-crypto.sh
       - run: sh host/test-nvmet-listeners.sh
+      - run: sh host/test-locks.sh
   go:
     runs-on: ubuntu-latest
     defaults:

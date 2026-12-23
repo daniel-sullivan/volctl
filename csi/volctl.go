@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strconv"
+	"strings"
 )
 
 // argOK mirrors the agent's argument charset check.
@@ -44,18 +46,34 @@ func (v *volctl) run(args ...string) (string, error) {
 	return v.ops.run(context.Background(), v.node, v.name, args...)
 }
 
-func (v *volctl) list() ([]vol, error) {
-	return v.listContext(context.Background())
-}
+// A sweep has no filter. A placement request additionally returns the number
+// of live volumes on this host, without serializing unrelated records.
+type volumeQuery struct{ id, claim string }
 
-func (v *volctl) listContext(ctx context.Context) ([]vol, error) {
-	out, err := v.ops.run(ctx, v.node, v.name, "list", "--json")
+func (v *volctl) listContext(ctx context.Context, q volumeQuery) ([]vol, int, error) {
+	args := []string{"list"}
+	switch {
+	case q.id != "":
+		args = append(args, "--id", q.id)
+	case q.claim != "":
+		args = append(args, "--claim", q.claim)
+	}
+	out, err := v.ops.run(ctx, v.node, v.name, append(args, "--json")...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
+	}
+	var count int
+	if q.claim != "" {
+		var n string
+		n, out, _ = strings.Cut(out, "\n")
+		count, err = strconv.Atoi(n)
+		if err != nil || count < 0 {
+			return nil, 0, fmt.Errorf("invalid placement count from %s", v.name)
+		}
 	}
 	var vs []vol
 	if err := json.Unmarshal([]byte(out), &vs); err != nil {
-		return nil, fmt.Errorf("parse volctl list from %s: %w", v.name, err)
+		return nil, 0, fmt.Errorf("parse volctl list from %s: %w", v.name, err)
 	}
-	return vs, nil
+	return vs, count, nil
 }

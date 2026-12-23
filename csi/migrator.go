@@ -75,6 +75,10 @@ type migrator struct {
 func newMigrator(c *controller, kc *kube) *migrator {
 	f := informers.NewSharedInformerFactory(kc.cs, 10*time.Minute)
 	pvcInf, pvInf := f.Core().V1().PersistentVolumeClaims(), f.Core().V1().PersistentVolumes()
+	_ = pvcInf.Informer().AddIndexers(cache.Indexers{"claimName": func(o any) ([]string, error) {
+		return []string{"pvc-" + string(o.(*corev1.PersistentVolumeClaim).UID)}, nil
+	}})
+	c.claims, c.pvs = pvcInf.Informer().GetIndexer(), pvInf.Lister()
 	_ = pvInf.Informer().AddIndexers(cache.Indexers{"handle": func(o any) ([]string, error) {
 		if pv, ok := o.(*corev1.PersistentVolume); ok && pv.Spec.CSI != nil && pv.Spec.CSI.Driver == driverName {
 			return []string{pv.Spec.CSI.VolumeHandle}, nil
@@ -196,9 +200,9 @@ func (m *migrator) reconcile(ctx context.Context, key string) error {
 	if a[annPhase] == phaseSwitch {
 		return m.switchOver(ctx, pvc, pv, id, a[annSnap])
 	}
-	m.c.mu.Lock()
-	l, _, err := m.c.locate(ctx, func(v vol) bool { return v.ID == id })
-	m.c.mu.Unlock()
+	unlock := m.c.mu.lock(id)
+	l, _, err := m.c.locate(ctx, id)
+	unlock()
 	if err != nil {
 		return err
 	}
@@ -508,7 +512,7 @@ func (m *migrator) transfer(ctx context.Context, src, dst *volctl, id, from, to,
 
 // sweep deletes rollback copies older than their PVC's keep-source (default 7 days).
 func (m *migrator) sweep(ctx context.Context) {
-	_, migrated, _ := m.c.scan(ctx)
+	_, migrated, _ := m.c.scan(ctx, "")
 	for _, o := range migrated {
 		keep := defaultKeep
 		pvc := m.pvcFor(o.v.ID)
@@ -533,9 +537,9 @@ func (m *migrator) sweep(ctx context.Context) {
 		if at == 0 || time.Since(time.Unix(at, 0)) < keep {
 			continue
 		}
-		m.c.mu.Lock()
+		unlock := m.c.mu.lock(o.v.ID)
 		_, err = o.b.run("delete", o.v.ID)
-		m.c.mu.Unlock()
+		unlock()
 		log.Printf("sweep: deleted rollback copy of %s on %s (migrated %s ago): %v", o.v.ID, o.b.name, time.Since(time.Unix(at, 0)).Round(time.Minute), err)
 		if pvc != nil && err == nil {
 			m.rec.Eventf(pvc, corev1.EventTypeNormal, "RollbackCopyDeleted", "deleted the copy of %s on %s after %s", o.v.ID, o.b.name, keep)
@@ -592,7 +596,7 @@ func commonBase(src, dst *volctl, id string, srcSnaps []string) (string, error) 
 }
 
 func find(b *volctl, id string) (*vol, error) {
-	vs, err := b.list()
+	vs, _, err := b.listContext(context.Background(), volumeQuery{id: id})
 	if err != nil {
 		return nil, err
 	}

@@ -63,6 +63,13 @@ func TestEmptyZFSAllowsMultipleAgents(t *testing.T) {
 		if strings.HasPrefix(args, "locate-zfs-attachment") {
 			out = "missing"
 		}
+		if strings.HasPrefix(args, "list --claim ") && !strings.Contains(out, "\n") {
+			if out == "[]" {
+				out = "0\n" + out
+			} else {
+				out = "1\n" + out
+			}
+		}
 		return true, &unstructured.Unstructured{Object: map[string]any{"metadata": map[string]any{"name": "op"}, "status": map[string]any{"phase": phaseDone, "output": out}}}, nil
 	})
 	b := &volctl{name: "pool", node: "a", ops: &opClient{dc: dc}}
@@ -105,11 +112,18 @@ func TestSharedZFSPoolPlacementAndDiscovery(t *testing.T) {
 		if strings.HasPrefix(args, "create ") {
 			out = "vol-bb"
 		}
-		if args == "list --json" && host == "a" {
+		if strings.HasPrefix(args, "list --claim ") && host == "a" {
 			out = "[{\"id\":\"vol-aa\",\"name\":\"existing\",\"size\":1073741824,\"state\":\"available\"}]"
 		}
-		if args == "list --json" && host == "b" && createdOn != "" {
+		if strings.HasPrefix(args, "list --") && host == "b" && createdOn != "" {
 			out = "[{\"id\":\"vol-bb\",\"name\":\"new\",\"size\":1073741824,\"state\":\"available\"}]"
+		}
+		if strings.HasPrefix(args, "list --claim ") && !strings.Contains(out, "\n") {
+			if out == "[]" {
+				out = "0\n" + out
+			} else {
+				out = "1\n" + out
+			}
 		}
 		return true, &unstructured.Unstructured{Object: map[string]any{"metadata": map[string]any{"name": "op"}, "status": map[string]any{"phase": phaseDone, "output": out}}}, nil
 	})
@@ -123,7 +137,7 @@ func TestSharedZFSPoolPlacementAndDiscovery(t *testing.T) {
 	if createdOn != "b" {
 		t.Fatalf("volume created on %q, want b", createdOn)
 	}
-	got, _, err := c.locate(t.Context(), func(v vol) bool { return v.ID == "vol-bb" })
+	got, _, err := c.locate(t.Context(), "vol-bb")
 	if err != nil || got == nil || got.b.node != "b" {
 		t.Fatalf("location = %+v, %v", got, err)
 	}

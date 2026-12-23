@@ -11,7 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
+
 	"time"
 
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
@@ -34,7 +34,7 @@ type node struct {
 	hostnqn, hostid, traddr, trsvcid     string
 	incusEndpoint, incusGuest, incusRoot string
 	m                                    *mount.SafeFormatAndMount
-	mu                                   sync.Mutex
+	mu                                   keyedLocks
 }
 
 func newNode(hostnqnFile, traddr, trsvcid string) (*node, error) {
@@ -264,8 +264,7 @@ func (n *node) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRequ
 	if msg := checkCaps([]*csi.VolumeCapability{req.GetVolumeCapability()}); msg != "" {
 		return nil, status.Error(codes.InvalidArgument, msg)
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	defer n.mu.lock(req.GetVolumeId())()
 	if n.incusEndpoint != "" {
 		return n.incusStage(ctx, req)
 	}
@@ -301,8 +300,7 @@ func (n *node) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVolume
 	if staging == "" {
 		return nil, status.Error(codes.InvalidArgument, "staging path required")
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	defer n.mu.lock(req.GetVolumeId())()
 	if err := mount.CleanupMountPoint(staging, n.m, false); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -329,8 +327,7 @@ func (n *node) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolume
 		return nil, status.Error(codes.InvalidArgument, msg)
 	}
 	if n.incusEndpoint != "" {
-		n.mu.Lock()
-		defer n.mu.Unlock()
+		defer n.mu.lock(req.GetVolumeId())()
 		id := req.GetVolumeId()
 		if !validID(id) {
 			return nil, status.Error(codes.InvalidArgument, "volume id required")
@@ -365,8 +362,7 @@ func (n *node) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpublishVo
 		if !validID(req.GetVolumeId()) {
 			return nil, status.Error(codes.InvalidArgument, "volume id required")
 		}
-		n.mu.Lock()
-		defer n.mu.Unlock()
+		defer n.mu.lock(req.GetVolumeId())()
 	}
 	if err := mount.CleanupMountPoint(req.GetTargetPath(), n.m, true); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())

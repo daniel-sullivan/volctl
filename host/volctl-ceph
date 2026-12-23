@@ -1,4 +1,4 @@
-# Sourced by volctl; shares its host lock and NVMe/TCP export code.
+# Sourced by volctl; shares its volume locks and NVMe/TCP export code.
 # Physical targets serve the pool; workload nodes don't need CephX or LUKS keys.
 CEPH_FORMAT=luks2-rbd-v1
 CEPH_STATE_KEY=volctl.state
@@ -34,7 +34,7 @@ ceph_decode() {
 }
 ceph_load() {
 	local meta
-	meta=$(ceph_rbd image-meta list --format json "$(ceph_image "$1")") || return 1
+	meta=$(ceph_rbd image-meta list --format json "$(ceph_image "$1")") || return $?
 	printf '%s\n' "$meta" | ceph_decode "$1"
 }
 ceph_need_vol() {
@@ -95,7 +95,7 @@ ceph_map() {
 	dev=$(ceph_mapped "$1") || return 1
 	if [ -z "$dev" ]; then
 		# Lock on the initial LUKS header read, not only on writes. A lock held
-		# elsewhere is an error; don't wait forever while holding the host lock.
+		# elsewhere is an error; don't wait forever while holding the volume lock.
 		if ! dev=$(ceph_rbd device map --device-type krbd --options noshare,exclusive,lock_on_read,lock_timeout=20 "$(ceph_image "$1")"); then
 			ceph_report_holder "$1"
 			return 1
@@ -138,6 +138,7 @@ ceph_create() {
 		pvc-*) v=$(ceph_claim_id "$NAME");;
 		*) v=$(ceph_newid);;
 	esac || die "cannot generate volume id"
+	lock_volume "$v"
 	# A random staging image belongs solely to this attempt. Rename publishes
 	# only a completed image and fails if another attempt already won.
 	local tmp staged published_id
@@ -268,11 +269,22 @@ ceph_delete() {
 
 ceph_rows() {
 	local imgs ids v meta
-	imgs=$(ceph_rbd list --pool "$POOL" --format json) || return 1
-	ids=$(printf '%s\n' "$imgs" | jq -r 'if type == "array" then .[] else error("invalid RBD image list") end') || return 1
+	if [ -n "${1:-}" ]; then
+		ids=$1
+	else
+		imgs=$(ceph_rbd list --pool "$POOL" --format json) || return 1
+		ids=$(printf '%s\n' "$imgs" | jq -r 'if type == "array" then .[] else error("invalid RBD image list") end') || return 1
+	fi
 	for v in $ids; do
 		ceph_valid_vol "$v" || continue
-		meta=$(ceph_load "$v") || return 1
+		if meta=$(ceph_load "$v"); then :
+		elif [ "$?" = 2 ] && [ -n "${1:-}" ]; then
+			# ENOENT can also mean a missing pool/config. Confirm absence
+			# with a directory read; never fetch metadata for other images.
+			imgs=$(ceph_rbd list --pool "$POOL" --format json) || return 1
+			printf '%s\n' "$imgs" | jq -e --arg id "$v" 'type == "array" and index($id) == null' >/dev/null || return 1
+			continue
+		else return 1; fi
 		if [ -n "$meta" ]; then
 			local acl host= s=$NVMET/subsystems/$(nqn "$v")
 			for acl in "$s"/allowed_hosts/*; do [ ! -L "$acl" ] || host=${acl##*/}; done
@@ -283,9 +295,17 @@ ceph_rows() {
 	done
 }
 ceph_list() {
-	local rows
+	local rows id=
+	case "$1" in
+		--id) id=$2; shift 2 ;;
+		--claim)
+			case "$2" in pvc-*) id=$(ceph_claim_id "$2") || return 1 ;; esac
+			# A shared pool has no per-host placement count.
+			echo 0; shift 2 ;;
+	esac
+	if [ -n "$id" ]; then lock_volume "$id"; fi
 	parse_opts "$@"
-	rows=$(ceph_rows) || return 1
+	rows=$(ceph_rows "$id") || return 1
 	if [ -n "$JSON" ]; then printf '%s\n' "$rows" | jq -s .
 	else
 		printf 'VOLUME\tBYTES\tCLASS\tSTATE\tHOST\tNAME\n'
@@ -330,8 +350,12 @@ ceph_dispatch() {
 			"ceph_$command" "$@"
 			return $?;;
 	esac
-	# Also lock list: creation and its first metadata stamp are separate operations.
-	exec 9>"$LOCK"; flock -w 30 9 || die "another volctl is running"
+	case "$command" in
+		reap) lock_maintenance ;;
+		check-environment|reconcile) ;;
+		create|list) lock_shared ;;
+		*) lock_shared; lock_volume "$1" ;;
+	esac
 	# Confirm the record before the agent is allowed to unmount under flock.
 	if [ "$command" = reconcile-attachment ]; then
 		ceph_valid_vol "$1" || die "invalid volume"

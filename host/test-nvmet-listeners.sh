@@ -8,6 +8,7 @@ volctl=$(dirname "$0")/volctl
 eval "$(sed -n -e '/^die()/p' -e '/^nqn()/p' -e '/^# ---- nvmet /,/^# ---- commands /p' "$volctl")"
 NQN_PREFIX=nqn.2026-12.network.yatabe
 NVMET=$tmp
+LOCK=$tmp/lock
 PORT_SVC=4420
 VOLCTL_ADDR=192.0.2.10
 VOLCTL_LISTENERS='code-runners=2@192.0.2.20 monitoring=3@192.0.2.30'

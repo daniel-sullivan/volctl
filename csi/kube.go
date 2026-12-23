@@ -29,7 +29,10 @@ func kubeClients() *kube {
 	if err != nil {
 		log.Fatalf("kubernetes config: %v", err)
 	}
-	cfg.QPS, cfg.Burst = 20, 40
+	// A single host operation needs create/get/watch/delete on the caller
+	// and two get/status pairs on the agent. Allow a burst of independent
+	// probes and their replies to fit inside the four-second probe budget.
+	cfg.QPS, cfg.Burst = 400, 800
 	cs, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
 		log.Fatal(err)

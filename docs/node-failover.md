@@ -41,7 +41,9 @@ kube-system/volctl-node-failover Lease. Only its holder runs the checks.
    claim, a change of leader or replacement of the Node restart observation.
    The delay starts after the first successful checks, not at the power cut.
 4. The marker is node.kubernetes.io/out-of-service=volctl-nodeshutdown:NoExecute.
-   Reserve that value for volctl. On Ready=True the controller asks the agent
+   Reserve that value for volctl. The same patch records the physical host in
+   the volctl.io/out-of-service-host annotation. On Ready=True the controller
+   verifies the original host and unique cluster mapping and asks its agent
    for a fresh mapping audit. Only an explicit clean result removes that exact
    marker. Unrecorded, shared, obsolete or deleting mappings prevent return.
    The host agent runs independently of the CSI DaemonSet. Other taints,

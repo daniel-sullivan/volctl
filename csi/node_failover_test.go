@@ -96,7 +96,7 @@ func newFailoverCluster(t *testing.T) *failoverCluster {
 	dc.PrependReactor("delete", "volctloperations", func(a ktesting.Action) (bool, runtime.Object, error) {
 		del := a.(ktesting.DeleteAction)
 		p := del.GetDeleteOptions().Preconditions
-		if p != nil {
+		if p != nil && p.ResourceVersion != nil {
 			if p.UID == nil || string(*p.UID) != f.pending || p.ResourceVersion == nil || *p.ResourceVersion != "1" {
 				t.Fatal("unguarded claim race")
 			}
@@ -248,6 +248,74 @@ func TestNodeFailover(t *testing.T) {
 						t.Fatal(err)
 					}
 					f.check(false, false)
+				}
+			})
+		})
+	}
+}
+
+func TestFailoverIdentity(t *testing.T) {
+	for _, tc := range []string{"duplicate host", "swapped hosts", "replaced probe", "changed arguments", "missing local watch"} {
+		t.Run(tc, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFailoverCluster(t)
+				f.check(false, false)
+				time.Sleep(time.Minute)
+				switch tc {
+				case "duplicate host", "swapped hosts":
+					f.check(true, false)
+					f.set("c", v1.ConditionTrue)
+					relabel := func(name, host string) {
+						n := f.node(name)
+						n.Labels[f.label] = host
+						if _, err := f.kube.CoreV1().Nodes().Update(t.Context(), n, metav1.UpdateOptions{}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					relabel("c", "a")
+					if tc == "swapped hosts" {
+						relabel("a", "c")
+					}
+					f.check(true, false)
+				case "replaced probe", "changed arguments":
+					dc := f.backends[f.pool].ops.dc.(*dynamicfake.FakeDynamicClient)
+					pending := f.pending
+					dc.PrependReactor("get", "volctloperations", func(a ktesting.Action) (bool, runtime.Object, error) {
+						if a.(ktesting.GetAction).GetName() != pending {
+							return false, nil, nil
+						}
+						o, err := dc.Tracker().Get(opGVR, "", pending)
+						if err != nil {
+							t.Fatal(err)
+						}
+						op := o.(*unstructured.Unstructured)
+						if tc == "replaced probe" {
+							op.SetUID("new")
+						} else {
+							_ = unstructured.SetNestedStringSlice(op.Object, []string{"list"}, "spec", "args")
+						}
+						return true, op, nil
+					})
+					dc.PrependReactor("delete", "volctloperations", func(a ktesting.Action) (bool, runtime.Object, error) {
+						del := a.(ktesting.DeleteAction)
+						if del.GetName() != pending {
+							return false, nil, nil
+						}
+						p := del.GetDeleteOptions().Preconditions
+						if p == nil || p.UID == nil || string(*p.UID) != pending {
+							t.Fatal("unprotected deletion of replacement")
+						}
+						return true, nil, errors.New("UID conflict")
+					})
+					f.check(false, true)
+					if f.pending != "" {
+						t.Fatal("observation survived identity change")
+					}
+				case "missing local watch":
+					for _, r := range f.reports {
+						clear(r.Images)
+					}
+					f.check(false, true)
 				}
 			})
 		})

@@ -53,9 +53,17 @@ func (c *opClient) create(ctx context.Context, host, pool string, args []string,
 }
 
 func (c *opClient) submit(ctx context.Context, host, pool string, args []string, st *stream, va *storagev1.VolumeAttachment) (string, error) {
+	got, err := c.submitObject(ctx, host, pool, args, st, va)
+	if err != nil {
+		return "", err
+	}
+	return got.GetName(), nil
+}
+
+func (c *opClient) submitObject(ctx context.Context, host, pool string, args []string, st *stream, va *storagev1.VolumeAttachment) (*unstructured.Unstructured, error) {
 	for _, a := range args {
 		if !argOK.MatchString(a) {
-			return "", fmt.Errorf("refusing volctl argument %q", a)
+			return nil, fmt.Errorf("refusing volctl argument %q", a)
 		}
 	}
 	spec := map[string]any{"host": host, "args": toAny(args)}
@@ -76,15 +84,15 @@ func (c *opClient) submit(ctx context.Context, host, pool string, args []string,
 	}}
 	if va != nil {
 		if va.Name == "" || va.UID == "" {
-			return "", fmt.Errorf("missing VolumeAttachment generation")
+			return nil, fmt.Errorf("missing VolumeAttachment generation")
 		}
 		o.SetAnnotations(map[string]string{attachmentName: va.Name, attachmentUID: string(va.UID)})
 	}
 	got, err := c.dc.Resource(opGVR).Create(ctx, o, metav1.CreateOptions{})
 	if err != nil {
-		return "", fmt.Errorf("create operation for %s: %w", host, err)
+		return nil, fmt.Errorf("create operation for %s: %w", host, err)
 	}
-	return got.GetName(), nil
+	return got, nil
 }
 
 func resultOf(o *unstructured.Unstructured) opResult {

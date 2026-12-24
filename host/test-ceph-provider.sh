@@ -59,7 +59,25 @@ for field in id owner environment format host state; do
 done
 
 # A missing credential/failed cluster call must not look like an empty pool.
+ceph_rbd() { echo '[]'; }
+[ "$(ceph_watchers)" = complete ] || die 'empty pool not confirmed'
+ceph_rbd() {
+	case "$1" in
+		list) echo '["vol-aa","vol-bb"]';;
+		status) case "$4" in
+			*/vol-aa) echo '{"watchers":[{"client":7}]}';;
+			*) echo "$watch_reply";;
+		esac;;
+	esac
+}
+watch_reply='{"watchers":[]}'
+[ "$(ceph_watchers)" = '{"image":"vol-aa","clients":[7]}
+{"image":"vol-bb","clients":[]}
+complete' ] || die 'incomplete project watcher scan'
+watch_reply='{}'
+if ceph_watchers >/dev/null 2>&1; then die 'missing watcher list accepted'; fi
 ceph_rbd() { return 1; }
+if ceph_watchers >/dev/null 2>&1; then die 'unreachable Ceph accepted'; fi
 if ceph_list --json; then die "unavailable cluster looked empty"; fi
 ceph_rbd() {
 	case "$1" in

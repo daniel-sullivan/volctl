@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc"
@@ -30,6 +31,9 @@ func main() {
 	backends := flag.String("backends", "", "pool=node@ip,... pools (required), the node whose agent serves each, and its NVMe/TCP address (controller)")
 	nodeHostLabel := flag.String("node-host-label", "apollo.regali.co.jp/physical-host", "Kubernetes node label naming its physical volctl agent (controller)")
 	cephFailover := flag.Bool("ceph-failover", false, "allow shared Ceph takeover after auditing all mappings")
+	nodeFailover := flag.Bool("node-failover", false, "mark silent nodes out of service after accounting for Ceph watchers")
+	failoverPool := flag.String("node-failover-pool", "", "project's shared Ceph pool for node failover")
+	failoverDelay := flag.Duration("node-failover-delay", time.Minute, "continuous observation required before marking a node out of service")
 	defaultPool := flag.String("default-pool", "", "pool for StorageClasses without parameters.pool; default the first --backends pool (controller)")
 	nodeName := flag.String("node-name", os.Getenv("NODE_NAME"), "this node (agent)")
 	owner := flag.String("owner", "", "stable creating-cluster identity (agent or incus-host)")
@@ -187,6 +191,12 @@ func main() {
 		m := newMigrator(c, kc)
 		c.fenced = m.fenced
 		go m.run(context.Background())
+		if *nodeFailover {
+			if !*cephFailover || len(c.servers[*failoverPool]) < 2 || *failoverDelay <= 0 || *nodeHostLabel == "" {
+				log.Fatal("node failover requires --ceph-failover, a shared --node-failover-pool, a physical host label and a positive delay")
+			}
+			go c.electFailoverLeader(context.Background(), *nodeHostLabel, *failoverPool, *failoverDelay)
+		}
 	case "node":
 		n, err := newNode(*hostnqnFile, *traddr, *trsvcid)
 		if err != nil {

@@ -331,6 +331,21 @@ ceph_snapshot() {
 	ceph_rbd snap "$action" "$(ceph_image "$v")@$s"
 }
 
+# A complete scan, including images with no watches. Never turn a failed
+# directory/status read into a successful empty inventory.
+ceph_watchers() {
+	local imgs ids v status
+	imgs=$(ceph_rbd list --pool "$POOL" --format json) || return 1
+	ids=$(printf '%s\n' "$imgs" | jq -er 'if type == "array" and all(.[]; type == "string" and test("^vol-[0-9a-f]+$")) then join(" ") else error("invalid RBD image list") end') || return 1
+	for v in $ids; do
+		status=$(ceph_rbd status --format json "$(ceph_image "$v")") || return 1
+		printf '%s\n' "$status" | jq -ec --arg id "$v" '
+			if (.watchers | type) == "array" and all(.watchers[]; (.client | type) == "number" and .client > 0)
+			then {image:$id, clients:[.watchers[].client]} else error("invalid RBD status") end' || return 1
+	done
+	echo complete
+}
+
 ceph_dispatch() {
 	local command=$1; shift
 	case "$command" in
@@ -339,6 +354,7 @@ ceph_dispatch() {
 	[ -f "$CEPH_CONF/ceph.conf" ] && [ -f "$CEPH_CONF/keyring" ] && [ ! -L "$CEPH_CONF/keyring" ] || die "Ceph credentials unavailable for $POOL"
 	case "$(stat -c '%u:%a' "$CEPH_CONF/keyring")" in 0:400|0:600) ;; *) die "Ceph keyring must be root-only";; esac
 	case "$command" in
+		watchers) ceph_watchers; return $?;;
 		backup|restore)
 			# A backup reads an immutable snapshot. Restore writes a fresh image
 			# that remains invisible until its final metadata stamp. Neither

@@ -118,7 +118,7 @@ func TestDrain(t *testing.T) {
 					return err
 				}
 				if tc.down {
-					storage.hosts["b"].down = true
+					storage.set("b", func(h *fakeHost) { h.down = true })
 					// down injects an API read failure, not a silent operation.
 					if err := detach(); err == nil || !strings.Contains(err.Error(), "host unreachable") {
 						t.Fatalf("unreachable detach: %v", err)
@@ -132,7 +132,7 @@ func TestDrain(t *testing.T) {
 						}
 					}
 					storage.exports = nil
-					storage.hosts["b"].down = false
+					storage.set("b", func(h *fakeHost) { h.down = false })
 				}
 				if tc.publishFirst {
 					if err := publish(); status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "nqn.old") {

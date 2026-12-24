@@ -1,16 +1,77 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 )
 
 type mapping struct {
 	pool, id, client string
 	shared           bool
+}
+
+// Every watcher must be accounted for by the matching kernel client on a
+// responding host. No inference from attachment records or management IPs.
+type failoverReport struct {
+	Images map[string][]uint64
+	Local  map[string]uint64
+}
+
+func (a *agent) failoverStatus(ctx context.Context, pool string, audit bool) (string, error) {
+	if audit {
+		issues, err := a.auditMappings(pool)
+		if err != nil {
+			return "", err
+		}
+		if len(issues) > 0 {
+			return "", fmt.Errorf("mapping audit: %s", strings.Join(issues, "; "))
+		}
+		return "clean", nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	out, err := a.hostCommand(ctx, pool, "watchers").Output()
+	if err != nil {
+		return "", fmt.Errorf("inspect RBD watchers: %w", err)
+	}
+	out, complete := bytes.CutSuffix(out, []byte("complete\n"))
+	if !complete {
+		return "", fmt.Errorf("incomplete RBD watcher scan")
+	}
+	r := failoverReport{Images: map[string][]uint64{}, Local: map[string]uint64{}}
+	for line := range bytes.Lines(out) {
+		var row struct {
+			Image   string
+			Clients []uint64
+		}
+		if json.Unmarshal(line, &row) != nil || !incusVolumeID.MatchString(row.Image) || row.Clients == nil || r.Images[row.Image] != nil {
+			return "", fmt.Errorf("invalid watcher report")
+		}
+		r.Images[row.Image] = row.Clients
+	}
+	maps, err := a.mappings()
+	if err != nil {
+		return "", err
+	}
+	for _, m := range maps {
+		if m.pool != pool {
+			continue
+		}
+		id, err := strconv.ParseUint(strings.TrimPrefix(m.client, "client"), 10, 64)
+		if err != nil || id == 0 || m.shared || r.Local[m.id] != 0 {
+			return "", fmt.Errorf("ambiguous kernel client for %s", m.id)
+		}
+		r.Local[m.id] = id
+	}
+	data, err := json.Marshal(r)
+	return string(data), err
 }
 
 func (a *agent) mappings() ([]mapping, error) {
@@ -69,7 +130,7 @@ func (a *agent) auditMappings(pool string) ([]string, error) {
 		case len(fields) != 3:
 			reasons = append(reasons, "invalid record")
 		default:
-			live, err := a.present(context.Background(), fields[2], fields[0])
+			live, err := a.attachmentPresent(context.Background(), fields[2], fields[0], true)
 			if err != nil {
 				return nil, err
 			}

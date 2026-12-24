@@ -250,8 +250,10 @@ Ceph is reachable or the host stops answering. A guest still using its disk
 keeps it. A stalled
 host cannot prevent another from returning the complete Ceph inventory.
 A replacement krbd map waits while the old lock holder has a watch; after its
-watch expires krbd blocklists that client before breaking the lock. StatefulSets
-need Kubernetes' out-of-service procedure or their own node remediation.
+watch expires krbd blocklists that client before breaking the lock. If a
+terminating pod is still reported running, Kubernetes may never start the
+force-detach timer. See [opt-in node failover](docs/node-failover.md) for
+automatic out-of-service marking and its consequences for all workloads.
 Local ZFS volumes wait for their original host.
 
 Each new mapping uses krbd's `noshare` option so fencing one volume does not

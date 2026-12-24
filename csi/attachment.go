@@ -62,6 +62,10 @@ func (a *agent) runAttachment(ctx context.Context, cmd *exec.Cmd, o *unstructure
 }
 
 func (a *agent) present(ctx context.Context, name, uid string) (bool, error) {
+	return a.attachmentPresent(ctx, name, uid, false)
+}
+
+func (a *agent) attachmentPresent(ctx context.Context, name, uid string, audit bool) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	va, err := a.dc.Resource(storagev1.SchemeGroupVersion.WithResource("volumeattachments")).Get(ctx, name, metav1.GetOptions{})
@@ -74,7 +78,9 @@ func (a *agent) present(ctx context.Context, name, uid string) (bool, error) {
 	if va.GetName() != name || va.GetUID() == "" {
 		return false, fmt.Errorf("incomplete attachment %s", name)
 	}
-	return string(va.GetUID()) == uid, nil
+	// A deleting attachment still protects a busy export from cleanup, but
+	// cannot count as a clean mapping when returning a host to service.
+	return string(va.GetUID()) == uid && (!audit || va.GetDeletionTimestamp() == nil), nil
 }
 
 func (a *agent) runReconcileAttachment(ctx context.Context, cmd *exec.Cmd, uid, id, name string) error {

@@ -7,6 +7,7 @@ import (
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
@@ -124,6 +125,17 @@ func TestAuditMappings(t *testing.T) {
 	if out, err = a.auditMappings("pool"); err != nil || len(out) != 0 {
 		t.Fatalf("cycled: %v %v", out, err)
 	}
+	deleting := drainAttachment("two")
+	now := metav1.Now()
+	deleting.DeletionTimestamp = &now
+	a.dc = dynamicfake.NewSimpleDynamicClient(scheme, drainAttachment("one"), deleting)
+	if _, err := a.failoverStatus(t.Context(), "pool", true); err == nil {
+		t.Fatal("deleting mapping reported clean")
+	}
+	if active, err := a.present(t.Context(), "two", "two-uid"); err != nil || !active {
+		t.Fatal("deleting attachment no longer protects export")
+	}
+	a.dc = dynamicfake.NewSimpleDynamicClient(scheme, drainAttachment("one"), drainAttachment("two"))
 	put(a.attachmentDir+"/owner/pool/vol-ab", "retired nqn.host two")
 	if out, err = a.auditMappings("pool"); err != nil || len(out) != 1 || !strings.Contains(out[0], "obsolete UID") {
 		t.Fatalf("stale: %v %v", out, err)

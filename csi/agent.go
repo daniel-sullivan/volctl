@@ -33,6 +33,7 @@ import (
 
 // subcommands an operation may run (mirrors what the controller and migrator need)
 var agentAllowed = map[string]bool{
+	"failover-status": true, "audit-mappings": true,
 	"locate-zfs-attachment": true,
 	"list":                  true, "show": true, "create": true, "attach": true, "detach": true, "delete": true,
 	"snapshot": true, "snaps": true, "unsnap": true, "retire": true, "adopt": true,
@@ -309,6 +310,11 @@ func (a *agent) execute(ctx context.Context, o *unstructured.Unstructured) {
 				return
 			}
 		}
+	}
+	if args[0] == "failover-status" || args[0] == "audit-mappings" {
+		out, err := a.failoverStatus(ctx, pool, args[0] == "audit-mappings")
+		a.finish(ctx, o, out, err, 0)
+		return
 	}
 	guarded := args[0] == "attach" || args[0] == "detach"
 	if guarded {

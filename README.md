@@ -83,6 +83,23 @@ node ever attached and whose claim is gone or bound to another volume.
 Volumes are sparse: set `VOLCTL_MIN_FREE="overflow=20G"` in `/etc/volctl.conf` to refuse new
 volumes on a pool with less free space, so that they go to the next host.
 
+## Restarting a storage host
+
+A volume on another host's ZFS pool survives that host's restart. The initiator connects with
+`ctrl_loss_tmo=-1` and without `fast_io_fail_tmo`: reads and writes wait, for as long as it
+takes, and continue once the host exports the volume again. A pod whose storage host never
+returns therefore hangs until its volume is disconnected by hand.
+
+Two things make the initiator give up its disk when the host is back, whatever its timeouts:
+a namespace UUID other than before, and a connection refused because the volume is not
+exported yet. volctl derives the UUID from the volume's NQN, and `volctl reconcile` prepares
+all exports before it opens the port. That holds only if nothing else exports a volume first:
+run one `volctl reconcile` for the whole host at boot, without `VOLCTL_OWNER`, and start the
+agents after it (`After=volctl-reconcile.service`).
+
+Volumes attached before the upgrade keep their random UUID until they are attached again, and
+lose their disk at the next restart of their host.
+
 ## Shared pools and cluster ownership
 
 Start each agent with a stable, unique `--owner=<cluster-id>` (lowercase letters,
@@ -94,8 +111,9 @@ exact initiator NQNs, one per line; do not share NQNs between clusters. NQNs
 are identifiers, so isolate the NVMe/TCP network between untrusted clusters.
 
 Direct host commands require `VOLCTL_OWNER` and may select the encryption
-environment with `VOLCTL_ENVIRONMENT`; run reconcile and reap separately for
-each owner and environment. Before upgrading, explicitly stamp every existing
+environment with `VOLCTL_ENVIRONMENT`; run reap separately for each owner and
+environment. At boot run reconcile once without an owner: it then restores the exports of
+every owner. Before upgrading, explicitly stamp every existing
 volume and image with `volctl:owner` after verifying its creating cluster.
 Unstamped data is inaccessible until stamped; never infer ownership from a
 name or an encryption environment. Properties are included in send streams

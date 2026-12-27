@@ -18,7 +18,7 @@
 #   volctl show VOL                 every property, nvmet state
 #   volctl events [VOL]             lifecycle history
 #   volctl reap                     apply lifecycle policies (cron, every minute)
-#   volctl reconcile                rebuild nvmet from ZFS (boot)
+#   volctl reconcile                rebuild nvmet from ZFS (boot); without VOLCTL_OWNER, for every owner
 #   volctl retire VOL DEST          after a migration: mark this copy migrated (never served again)
 #   volctl adopt VOL                after a migration: take over a received copy (available)
 #   volctl send VOL SNAP [--from BASE] [--props] [--environment ENV]  stream VOL@SNAP to stdout
@@ -56,9 +56,6 @@ if [ -n "${VOLCTL_SELECT:-}" ]; then
 else
 	POOL=${POOLS%% *}
 fi
-VOLROOT=$POOL/vols
-IMGROOT=$POOL/images
-VOLROOT_MNT=/$VOLROOT
 CONF_DIR=${VOLCTL_CONFIG_DIR:-/etc/volctl}
 NQN_PREFIX=nqn.2026-12.network.yatabe
 PORT_SVC=4420
@@ -71,32 +68,41 @@ die() { echo "volctl: $*" >&2; exit 1; }
 now() { date +%s; }
 
 OWNER=${AGENT_OWNER:-${VOLCTL_OWNER:-}}
-case "$OWNER" in ''|-*|*-|*--*|*[!a-z0-9-]*) die "set VOLCTL_OWNER to a valid cluster owner";; esac
-ENVIRONMENT=
-CEPH_SCOPE=
-for entry in ${VOLCTL_CEPH_POOLS:-}; do
-	case "$entry" in
-		"$POOL="*)
-			[ -z "$CEPH_SCOPE" ] || die "multiple Ceph entries for $POOL"
-			CEPH_SCOPE=${entry#*=}
-			case "$POOL" in ''|-*|*[!a-zA-Z0-9._-]*) die "invalid RBD pool name";; esac
-			case "$CEPH_SCOPE" in ''|:*|*:) die "Ceph requires owner and environment";; *:*) ;; *) die "bad Ceph owner:environment entry for $POOL";; esac
-			ENVIRONMENT=${CEPH_SCOPE#*:}
-			;;
-	esac
-done
-for entry in ${VOLCTL_ENCRYPTED_POOLS:-}; do
-	case "$entry" in
-		"$POOL="*)
-			[ -z "$ENVIRONMENT" ] || die "multiple encryption environments for $POOL"
-			ENVIRONMENT=${entry#*=}
-			case "$ENVIRONMENT" in ''|-*|*-|*--*|*[!a-z0-9-]*) die "invalid encryption environment for $POOL";; esac ;;
-	esac
-done
+[ -z "$OWNER" ] && [ "${1:-}" = reconcile ] ||
+	case "$OWNER" in ''|-*|*-|*--*|*[!a-z0-9-]*) die "set VOLCTL_OWNER to a valid cluster owner";; esac
 
-# Agents select their encryption environment independently of the shared pool.
-if [ "${VOLCTL_ENVIRONMENT+x}" = x ]; then ENVIRONMENT=$VOLCTL_ENVIRONMENT; fi
-case "$ENVIRONMENT" in '') ;; -*|*-|*--*|*[!a-z0-9-]*) die "invalid encryption environment";; esac
+use_pool() { # select POOL and everything that follows from it
+	local entry
+	POOL=$1
+	VOLROOT=$POOL/vols
+	IMGROOT=$POOL/images
+	VOLROOT_MNT=/$VOLROOT
+	ENVIRONMENT=
+	CEPH_SCOPE=
+	for entry in ${VOLCTL_CEPH_POOLS:-}; do
+		case "$entry" in
+			"$POOL="*)
+				[ -z "$CEPH_SCOPE" ] || die "multiple Ceph entries for $POOL"
+				CEPH_SCOPE=${entry#*=}
+				case "$POOL" in ''|-*|*[!a-zA-Z0-9._-]*) die "invalid RBD pool name";; esac
+				case "$CEPH_SCOPE" in ''|:*|*:) die "Ceph requires owner and environment";; *:*) ;; *) die "bad Ceph owner:environment entry for $POOL";; esac
+				ENVIRONMENT=${CEPH_SCOPE#*:}
+				;;
+		esac
+	done
+	for entry in ${VOLCTL_ENCRYPTED_POOLS:-}; do
+		case "$entry" in
+			"$POOL="*)
+				[ -z "$ENVIRONMENT" ] || die "multiple encryption environments for $POOL"
+				ENVIRONMENT=${entry#*=}
+				case "$ENVIRONMENT" in ''|-*|*-|*--*|*[!a-z0-9-]*) die "invalid encryption environment for $POOL";; esac ;;
+		esac
+	done
+	# Agents select their encryption environment independently of the shared pool.
+	if [ "${VOLCTL_ENVIRONMENT+x}" = x ]; then ENVIRONMENT=$VOLCTL_ENVIRONMENT; fi
+	case "$ENVIRONMENT" in '') ;; -*|*-|*--*|*[!a-z0-9-]*) die "invalid encryption environment";; esac
+}
+use_pool "$POOL"
 
 event() { # vol action detail...
 	local v=$1 a=$2; shift 2
@@ -291,6 +297,10 @@ nvmet_publish() { # vol host — idempotent
 	return 1
 }
 
+nvmet_uuid() { # the same for a volume on every export: a hash of its NQN, as a version 8 UUID
+	nqn "$1" | sha256sum | sed 's/^\(.\{8\}\)\(.\{4\}\).\(.\{3\}\).\(.\{3\}\)\(.\{12\}\).*/\1-\2-8\3-8\4-\5/'
+}
+
 nvmet_publish_device() { # shared export path: vol host block-device
 	local v=$1 h=$2 dev=$3 s=$NVMET/subsystems/$(nqn "$1")
 	if nvmet_other_port "$v"; then
@@ -299,6 +309,9 @@ nvmet_publish_device() { # shared export path: vol host block-device
 	[ -d "$s" ] || { mkdir "$s" && echo 0 > "$s/attr_allow_any_host"; } || return 1
 	[ -d "$s/namespaces/1" ] || mkdir "$s/namespaces/1" || return 1
 	if [ "$(cat "$s/namespaces/1/enable")" != 1 ]; then
+		# An initiator that reconnects drops the disk if this differs from before; the
+		# kernel's default is random for each export.
+		nvmet_uuid "$v" > "$s/namespaces/1/device_uuid" || return 1
 		echo -n "$dev" > "$s/namespaces/1/device_path" && echo 1 > "$s/namespaces/1/enable" || return 1
 	else
 		[ "$(cat "$s/namespaces/1/device_path")" = "$dev" ] || return 1
@@ -313,7 +326,20 @@ nvmet_link() (
 	exec 7>"$LOCK.configfs"; flock -w 30 7 || return 1
 	[ -d "$NVMET/hosts/$h" ] || mkdir "$NVMET/hosts/$h" || return 1
 	[ -L "$s/allowed_hosts/$h" ] || ln -s "$NVMET/hosts/$h" "$s/allowed_hosts/" || return 1
-	[ -L "$NVMET/ports/$PORT_ID/subsystems/$(nqn "$v")" ] || ln -s "$s" "$NVMET/ports/$PORT_ID/subsystems/" || return 1
+	[ ! -L "$NVMET/ports/$PORT_ID/subsystems/$(nqn "$v")" ] || return 0
+	if [ -n "${LINKS:-}" ]; then echo "$s" >> "$LINKS/$PORT_ID"
+	else ln -s "$s" "$NVMET/ports/$PORT_ID/subsystems/"; fi
+)
+
+nvmet_link_prepared() (
+	local list failed=0
+	exec 7>"$LOCK.configfs"; flock -w 30 7 || return 1
+	for list in "$LINKS"/*; do
+		[ -f "$list" ] || continue
+		# One command, so that all links exist within moments of the first.
+		ln -s $(cat "$list") "$NVMET/ports/${list##*/}/subsystems/" || failed=1
+	done
+	[ "$failed" = 0 ]
 )
 
 nvmet_unpublish() { # vol — idempotent; unlinking from the port tears down live controllers
@@ -769,7 +795,35 @@ held_anywhere() { # VOL: attached in any of this host's pools (subsystems are pe
 	return 1
 }
 
+volume_owners() {
+	local owners
+	volume_root || { [ $? = 2 ]; return; }
+	owners=$(zfs list -H -t volume -r -d 1 -o "$P:owner" "$VOLROOT") || return 1
+	printf '%s\n' "$owners" | grep -E '^[a-z0-9]+(-[a-z0-9]+)*$' | sort -u
+}
+
+# The first link to a port opens it, and an initiator whose volume is not linked by then is
+# refused for good and drops its disk. So prepare the exports of all pools, and without
+# VOLCTL_OWNER of all owners, before linking any.
 cmd_reconcile() {
+	local pool owners owner failed=0
+	LINKS=$(mktemp -d) || die "cannot create a temporary directory"
+	trap 'rm -rf "$LINKS"' EXIT
+	for pool in ${VOLCTL_SELECT:-$POOLS}; do
+		use_pool "$pool"
+		[ -z "$CEPH_SCOPE" ] || continue # Kubernetes republishes these
+		owners=$OWNER
+		[ -n "$owners" ] || owners=$(volume_owners) || { echo "volctl: cannot list the owners in $pool" >&2; failed=1; continue; }
+		for owner in $owners; do
+			(every_owner=; [ -n "$OWNER" ] || every_owner=1
+			OWNER=$owner; nvmet_select_port; reconcile_owner "$every_owner") || failed=1
+		done
+	done
+	nvmet_link_prepared || failed=1
+	[ "$failed" = 0 ] || die "reconcile incomplete"
+}
+
+reconcile_owner() { # nonempty: take each volume's own encryption environment
 	local rows; rows=$(vol_rows) || die "cannot list volumes"
 	nvmet_up || die "cannot initialize NVMe listener"
 	local failed=0
@@ -778,7 +832,7 @@ cmd_reconcile() {
 		case "$state" in
 			in-use|in-use\?)
 				if [ -n "${host#-}" ]; then
-					if (nvmet_publish "$v" "$host"); then event "$v" reconcile "republished host=$host"
+					if ([ -z "$1" ] || ENVIRONMENT=${env#-}; nvmet_publish "$v" "$host"); then event "$v" reconcile "republished host=$host"
 					else failed=1; fi
 				fi ;;
 		esac
@@ -847,7 +901,7 @@ if [ "$cmd" = locate-zfs-attachment ]; then
 	exit 0
 fi
 # host-wide maintenance with no pool chosen: once per pool (each run takes the lock itself)
-case "$cmd" in reconcile|reap)
+case "$cmd" in reap)
 	if [ -z "${VOLCTL_SELECT:-}" ] && [ "$POOLS" != "${POOLS%% *}" ]; then
 		rc=0
 		for p in $POOLS; do
@@ -863,7 +917,7 @@ CRYPTO_LIB=$(dirname "$0")/volctl-crypto
 [ -r "$CRYPTO_LIB" ] || CRYPTO_LIB=/usr/local/libexec/volctl/volctl-crypto
 [ -r "$CRYPTO_LIB" ] || die "encryption provider unavailable"
 . "$CRYPTO_LIB"
-if [ -n "$CEPH_SCOPE" ]; then
+if [ -n "$CEPH_SCOPE" ] && [ "$cmd" != reconcile ]; then
 	[ "$OWNER:$ENVIRONMENT" = "$CEPH_SCOPE" ] || die "pool $POOL is not served for this owner and encryption environment"
 	CEPH_LIB=$(dirname "$0")/volctl-ceph
 	[ -r "$CEPH_LIB" ] || die "cannot load Ceph backend"

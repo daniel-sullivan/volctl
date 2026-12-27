@@ -1,0 +1,28 @@
+#!/bin/sh
+# zfs list, get and set over files: $ZFS_STATE/<dataset>/<property>
+cmd=$1 cols=name children=
+shift
+while [ $# -gt 1 ]; do
+	case "$1" in
+		-o) cols=$2; shift ;;
+		-r) children=1 ;;
+		-d|-t) shift ;;
+		-*) ;;
+		*=*) for ds; do :; done; echo "${1#*=}" > "$ZFS_STATE/$ds/${1%%=*}" ;;
+		*) property=$1 ;;
+	esac
+	shift
+done
+[ -d "$ZFS_STATE/$1" ] || { echo "cannot open '$1': dataset does not exist" >&2; exit 1; }
+value() { if [ "$1" = name ]; then echo "$2"; else cat "$ZFS_STATE/$2/$1" 2>/dev/null || echo -; fi; }
+case "$cmd" in
+	get) value "$property" "$1" ;;
+	list)
+		if [ -n "$children" ]; then set -- "$ZFS_STATE/$1"/vol-*; else set -- "$ZFS_STATE/$1"; fi
+		for path; do
+			[ -d "$path" ] || continue
+			row=
+			for c in $(echo "$cols" | tr , ' '); do row="$row	$(value "$c" "${path#"$ZFS_STATE"/}")"; done
+			echo "${row#?}"
+		done ;;
+esac

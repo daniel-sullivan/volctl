@@ -30,7 +30,7 @@ const (
 	phaseDone      = "Succeeded"
 	phaseFailed    = "Failed"
 	streamPort     = "4421"
-	opDefaultWait  = 2 * time.Minute
+	opDefaultWait  = 10 * time.Minute // volume operations queue behind disk writes
 )
 
 // stream describes the data half of a transfer: a recv op accepts one connection carrying

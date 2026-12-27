@@ -31,6 +31,18 @@ stamp_new() {
 }
 (lock_shared; cmd_create 1G --name pvc-test) >/dev/null
 
+# A retry of a claim whose create finished takes over that volume; another size is refused.
+claim_index() { echo 1 vol-ef; }
+claim_made() { [ "$1 $2" = "vol-ef 1G" ]; }
+[ "$(lock_shared; cmd_create 1G --name pvc-test)" = vol-ef ] || die "retry did not take over the volume"
+! (lock_shared; cmd_create 2G --name pvc-test) >/dev/null 2>&1 || die "a claim changed size"
+
+# All properties of a volume go in one zfs set, whatever is empty.
+eval "$(sed -n '/^setp()/,/^}/p' "$volctl")"
+P=p
+zfs() { echo "$*"; }
+[ "$(setp vol-ab state=available host= attached=)" = "set p:state=available p:host=- p:attached=- pool/vols/vol-ab" ] || die "properties not set together"
+
 # Check all three configfs critical sections before any real filesystem access.
 NVMET=$tmp
 PORT_ID=1

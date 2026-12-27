@@ -33,6 +33,7 @@ type node struct {
 	csi.UnimplementedNodeServer
 	hostnqn, hostid, traddr, trsvcid     string
 	incusEndpoint, incusGuest, incusRoot string
+	topology                             string // Kubernetes node name to announce; empty: no topology
 	m                                    *mount.SafeFormatAndMount
 	mu                                   keyedLocks
 }
@@ -74,7 +75,11 @@ func newNode(hostnqnFile, traddr, trsvcid string) (*node, error) {
 }
 
 func (n *node) NodeGetInfo(context.Context, *csi.NodeGetInfoRequest) (*csi.NodeGetInfoResponse, error) {
-	return &csi.NodeGetInfoResponse{NodeId: n.hostnqn}, nil
+	info := &csi.NodeGetInfoResponse{NodeId: n.hostnqn}
+	if n.topology != "" {
+		info.AccessibleTopology = &csi.Topology{Segments: map[string]string{topologyKey: n.topology}}
+	}
+	return info, nil
 }
 
 func (n *node) NodeGetCapabilities(context.Context, *csi.NodeGetCapabilitiesRequest) (*csi.NodeGetCapabilitiesResponse, error) {

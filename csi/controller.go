@@ -13,7 +13,6 @@ import (
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +41,7 @@ type controller struct {
 	backends     map[string]*volctl
 	servers      map[string]map[string]*volctl // pool -> physical agent -> backend
 	nodeServer   func(context.Context, string) (string, error)
+	nodeHost     func(context.Context, string) (string, error) // Kubernetes node -> physical host
 	kube         kubernetes.Interface
 	pvs          corelisters.PersistentVolumeLister
 	claims       cache.Indexer
@@ -318,6 +318,29 @@ func (c *controller) reserveHost(ctx context.Context, name, pool string, chosen 
 		}
 		return chosen, nil
 	}
+	claim, err := c.findClaim(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if at := claim.Annotations[placementAnnotation]; at != "" {
+		for _, b := range reachable {
+			if at == pool+"@"+b.node {
+				return b, nil
+			}
+		}
+		return nil, status.Errorf(codes.Unavailable, "recorded host %s unavailable", at)
+	}
+	at := pool + "@" + chosen.node
+	patch, _ := json.Marshal(map[string]any{"metadata": map[string]any{"resourceVersion": claim.ResourceVersion, "uid": claim.UID, "annotations": map[string]string{placementAnnotation: at}}})
+	saved, err := c.kube.CoreV1().PersistentVolumeClaims(claim.Namespace).Patch(ctx, claim.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+	if err != nil || saved.Annotations[placementAnnotation] != at {
+		return nil, status.Errorf(codes.Unavailable, "record placement: %v", err)
+	}
+	return chosen, nil
+}
+
+// findClaim returns the live, unbound claim a volume name was made from.
+func (c *controller) findClaim(ctx context.Context, name string) (*corev1.PersistentVolumeClaim, error) {
 	claims, err := c.claimsByName(ctx, name)
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "find claim: %v", err)
@@ -330,21 +353,7 @@ func (c *controller) reserveHost(ctx context.Context, name, pool string, chosen 
 		if claim.DeletionTimestamp != nil || claim.Spec.VolumeName != "" {
 			return nil, status.Error(codes.FailedPrecondition, "claim deleted or already bound")
 		}
-		if at := claim.Annotations[placementAnnotation]; at != "" {
-			for _, b := range reachable {
-				if at == pool+"@"+b.node {
-					return b, nil
-				}
-			}
-			return nil, status.Errorf(codes.Unavailable, "recorded host %s unavailable", at)
-		}
-		at := pool + "@" + chosen.node
-		patch, _ := json.Marshal(map[string]any{"metadata": map[string]any{"resourceVersion": claim.ResourceVersion, "uid": claim.UID, "annotations": map[string]string{placementAnnotation: at}}})
-		saved, err := c.kube.CoreV1().PersistentVolumeClaims(claim.Namespace).Patch(ctx, claim.Name, types.MergePatchType, patch, metav1.PatchOptions{})
-		if err != nil || saved.Annotations[placementAnnotation] != at {
-			return nil, status.Errorf(codes.Unavailable, "record placement: %v", err)
-		}
-		return chosen, nil
+		return claim, nil
 	}
 	return nil, status.Errorf(codes.Unavailable, "no claim found for %s", name)
 }
@@ -399,13 +408,19 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 	if pool == "" {
 		pool = c.defaultPool
 	}
-	b := c.backends[pool]
-	if b == nil {
-		return nil, status.Errorf(codes.InvalidArgument, "unknown pool %q (have %s)", pool, strings.Join(c.order, ", "))
-	}
 	environment := req.GetParameters()["environment"]
 	if environment != "" && !environmentOK.MatchString(environment) {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid encryption environment %q", environment)
+	}
+	if strings.ContainsAny(pool, ",@") {
+		if class != "scratch" {
+			return nil, status.Error(codes.InvalidArgument, "only class scratch takes a list of pools or a host")
+		}
+		return c.createScratch(ctx, name, pool, environment, size, req.GetAccessibilityRequirements())
+	}
+	b := c.backends[pool]
+	if b == nil {
+		return nil, status.Errorf(codes.InvalidArgument, "unknown pool %q (have %s)", pool, strings.Join(c.order, ", "))
 	}
 
 	defer c.mu.lock("claim:" + name)()
@@ -429,13 +444,7 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 		return nil, status.Errorf(codes.Unavailable, "pool %s has no reachable agent: %v", pool, down)
 	}
 	if existing != nil {
-		if existing.v.Environment != environment {
-			return nil, status.Errorf(codes.AlreadyExists, "%s exists in a different encryption environment", name)
-		}
-		if existing.v.Size < size {
-			return nil, status.Errorf(codes.AlreadyExists, "%s exists as %s with size %d < %d", name, existing.v.ID, existing.v.Size, size)
-		}
-		return &csi.CreateVolumeResponse{Volume: &csi.Volume{VolumeId: existing.v.ID, CapacityBytes: existing.v.Size}}, nil
+		return existingVolume(existing.v, name, environment, size)
 	}
 	b, release := c.chooseHost(reachable, counts)
 	defer release()
@@ -446,14 +455,9 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 			return nil, err
 		}
 	}
-	// persistent lifecycle for both classes: Kubernetes decides when a volume is deleted
-	args := environmentArgs([]string{"create", strconv.FormatInt(size, 10), "--class", class, "--lifecycle", "persistent", "--name", name}, environment)
-	id, err := b.ops.run(ctx, b.node, b.name, args...)
+	id, err := b.create(ctx, name, class, environment, size)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
-	}
-	if !validID(id) {
-		return nil, status.Errorf(codes.Internal, "unexpected volctl create output %q", id)
 	}
 	return &csi.CreateVolumeResponse{Volume: &csi.Volume{VolumeId: id, CapacityBytes: size}}, nil
 }

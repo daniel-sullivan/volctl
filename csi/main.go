@@ -35,7 +35,8 @@ func main() {
 	failoverPool := flag.String("node-failover-pool", "", "project's shared Ceph pool for node failover")
 	failoverDelay := flag.Duration("node-failover-delay", time.Minute, "continuous observation required before marking a node out of service")
 	defaultPool := flag.String("default-pool", "", "pool for StorageClasses without parameters.pool; default the first --backends pool (controller)")
-	nodeName := flag.String("node-name", os.Getenv("NODE_NAME"), "this node (agent)")
+	topology := flag.Bool("topology", false, "tell CreateVolume which node the pod runs on; enable on every node plugin before the controller (node, controller)")
+	nodeName := flag.String("node-name", os.Getenv("NODE_NAME"), "this node (agent, and node with --topology)")
 	owner := flag.String("owner", "", "stable creating-cluster identity (agent or incus-host)")
 	ownerEnvironment := flag.String("environment", "", "encryption environment served by this agent; empty for plaintext")
 	volctlCmd := flag.String("volctl", "nsenter -t 1 -m -- /usr/sbin/volctl", "how to run the host's volctl (agent)")
@@ -151,12 +152,12 @@ func main() {
 		log.Fatalf("listen %s: %v", path, err)
 	}
 	srv := grpc.NewServer(grpc.UnaryInterceptor(logCalls))
-	csi.RegisterIdentityServer(srv, &identity{controller: *mode == "controller"})
+	csi.RegisterIdentityServer(srv, &identity{controller: *mode == "controller", topology: *topology})
 	switch *mode {
 	case "controller":
 		kc := kubeClients()
 		ops := &opClient{dc: kc.dyn}
-		c := &controller{cephFailover: *cephFailover, backends: map[string]*volctl{}, servers: map[string]map[string]*volctl{}, defaultPool: *defaultPool, nodeServer: nodeServerResolver(kc.cs, *nodeHostLabel), kube: kc.cs}
+		c := &controller{cephFailover: *cephFailover, backends: map[string]*volctl{}, servers: map[string]map[string]*volctl{}, defaultPool: *defaultPool, nodeServer: nodeServerResolver(kc.cs, *nodeHostLabel), nodeHost: nodeHostResolver(kc.cs, *nodeHostLabel), kube: kc.cs}
 		for _, kv := range strings.Split(*backends, ",") {
 			pool, rest, ok := strings.Cut(strings.TrimSpace(kv), "=")
 			node, ip, ok2 := strings.Cut(rest, "@")
@@ -202,6 +203,12 @@ func main() {
 		if err != nil {
 			log.Fatalf("node: %v", err)
 		}
+		if *topology {
+			if *nodeName == "" {
+				log.Fatal("--topology requires --node-name (or NODE_NAME)")
+			}
+			n.topology = *nodeName
+		}
 		if *incusEndpoint != "" {
 			if !incusGuestName.MatchString(*incusGuest) || !filepath.IsAbs(*incusRoot) || !filepath.IsAbs(*incusEndpoint) {
 				log.Fatal("guest node requires --incus-guest and absolute --incus-root")
@@ -233,7 +240,7 @@ func logCalls(ctx context.Context, req any, info *grpc.UnaryServerInfo, h grpc.U
 
 type identity struct {
 	csi.UnimplementedIdentityServer
-	controller bool
+	controller, topology bool
 }
 
 func (i *identity) GetPluginInfo(context.Context, *csi.GetPluginInfoRequest) (*csi.GetPluginInfoResponse, error) {
@@ -245,6 +252,10 @@ func (i *identity) GetPluginCapabilities(context.Context, *csi.GetPluginCapabili
 	if i.controller {
 		caps = append(caps, &csi.PluginCapability{Type: &csi.PluginCapability_Service_{
 			Service: &csi.PluginCapability_Service{Type: csi.PluginCapability_Service_CONTROLLER_SERVICE}}})
+	}
+	if i.controller && i.topology {
+		caps = append(caps, &csi.PluginCapability{Type: &csi.PluginCapability_Service_{
+			Service: &csi.PluginCapability_Service{Type: csi.PluginCapability_Service_VOLUME_ACCESSIBILITY_CONSTRAINTS}}})
 	}
 	return &csi.GetPluginCapabilitiesResponse{Capabilities: caps}, nil
 }

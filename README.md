@@ -47,6 +47,59 @@ PV stay the same; replica counts are never touched. Progress is in the PVC's
 `volctl.yatabe.network/*` annotations and Events. The source copy is kept (state `migrated`,
 never served) for `volctl.yatabe.network/keep-source` (default 168h), then deleted.
 
+### Several pools for scratch volumes
+
+A class with `class: scratch` can list pools in order of preference:
+
+```yaml
+parameters:
+  class: scratch
+  pool: fast@host-a,overflow
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete
+```
+
+Each entry is a ZFS pool, or `POOL@HOST` for that pool on one host. A new volume goes to the
+first entry with a reachable host that accepts it. Where several hosts serve the entry's
+pool, the host of the pod's own node comes first, then the one with the fewest volumes. Here
+volumes lie on `host-a`; while it is down, on the `overflow` pool of the node the pod runs
+on; and on `host-a` again as soon as it answers. Existing volumes stay where they are. If no
+listed pool can take the volume, the pod stays pending and the claim is retried. A pinned claim
+(`volctl.io/create-on: POOL@HOST`, a pool of the class) still waits for its host. Classes
+with `class: persistent` take one pool only and are placed as described above.
+
+The pod's node reaches the driver through CSI topology. Start the node plugins with
+`--topology` (and `--node-name` or `NODE_NAME`), and once each `CSINode` lists the key
+`topology.volctl.csi.yatabe.network/node`, start the controller with it. In the other order the
+provisioner refuses new claims of every class on nodes without the key; turn it off in reverse.
+The node's host is its `--node-host-label`, or the node itself without that label. Volumes
+report no topology: PVs get no node affinity, and every node can still use every volume.
+Without the flag the list works, but has no preference for the pod's node.
+
+Such a claim does not wait for a host that failed to answer, so an interrupted create can leave
+an unused second volume there. Every ten minutes the controller deletes scratch volumes that no
+node ever attached and whose claim is gone or bound to another volume.
+
+Volumes are sparse: set `VOLCTL_MIN_FREE="overflow=20G"` in `/etc/volctl.conf` to refuse new
+volumes on a pool with less free space, so that they go to the next host.
+
+## Restarting a storage host
+
+A volume on another host's ZFS pool survives that host's restart. The initiator connects with
+`ctrl_loss_tmo=-1` and without `fast_io_fail_tmo`: reads and writes wait, for as long as it
+takes, and continue once the host exports the volume again. A pod whose storage host never
+returns therefore hangs until its volume is disconnected by hand.
+
+Two things make the initiator give up its disk when the host is back, whatever its timeouts:
+a namespace UUID other than before, and a connection refused because the volume is not
+exported yet. volctl derives the UUID from the volume's NQN, and `volctl reconcile` prepares
+all exports before it opens the port. That holds only if nothing else exports a volume first:
+run one `volctl reconcile` for the whole host at boot, without `VOLCTL_OWNER`, and start the
+agents after it (`After=volctl-reconcile.service`).
+
+Volumes attached before the upgrade keep their random UUID until they are attached again, and
+lose their disk at the next restart of their host.
+
 ## Shared pools and cluster ownership
 
 Start each agent with a stable, unique `--owner=<cluster-id>` (lowercase letters,
@@ -58,8 +111,9 @@ exact initiator NQNs, one per line; do not share NQNs between clusters. NQNs
 are identifiers, so isolate the NVMe/TCP network between untrusted clusters.
 
 Direct host commands require `VOLCTL_OWNER` and may select the encryption
-environment with `VOLCTL_ENVIRONMENT`; run reconcile and reap separately for
-each owner and environment. Before upgrading, explicitly stamp every existing
+environment with `VOLCTL_ENVIRONMENT`; run reap separately for each owner and
+environment. At boot run reconcile once without an owner: it then restores the exports of
+every owner. Before upgrading, explicitly stamp every existing
 volume and image with `volctl:owner` after verifying its creating cluster.
 Unstamped data is inaccessible until stamped; never infer ownership from a
 name or an encryption environment. Properties are included in send streams

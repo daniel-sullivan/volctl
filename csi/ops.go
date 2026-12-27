@@ -48,6 +48,11 @@ type opResult struct {
 	Bytes                int64
 }
 
+// opFailed is a host's answer that a command failed, as opposed to no answer.
+type opFailed string
+
+func (e opFailed) Error() string { return string(e) }
+
 func (c *opClient) create(ctx context.Context, host, pool string, args []string, st *stream) (string, error) {
 	return c.submit(ctx, host, pool, args, st, nil)
 }
@@ -252,7 +257,7 @@ func (c *opClient) runOperation(ctx context.Context, host, pool string, va *stor
 		return "", fmt.Errorf("%s: volctl %s: %w (is volctl-agent on %s running?)", host, strings.Join(args, " "), err, host)
 	}
 	if r.Phase != phaseDone {
-		return "", fmt.Errorf("%s: volctl %s: %s", host, strings.Join(args, " "), r.Error)
+		return "", opFailed(fmt.Sprintf("%s: volctl %s: %s", host, strings.Join(args, " "), r.Error))
 	}
 	return strings.TrimSpace(r.Output), nil
 }

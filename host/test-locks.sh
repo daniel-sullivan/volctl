@@ -5,7 +5,7 @@ set -eu
 tmp=$(mktemp -d)
 trap 'command rm -rf "$tmp"' EXIT
 volctl=$(dirname "$0")/volctl
-eval "$(sed -n -e '/^die()/p' -e '/^nqn()/p' -e '/^lock_shared()/,/^# ---- commands /p' -e '/^parse_opts()/,/^}/p' -e '/^cmd_create()/,/^}/p' "$volctl")"
+eval "$(sed -n -e '/^die()/p' -e '/^nqn()/p' -e '/^lock_shared()/,/^# ---- commands /p' -e '/^parse_opts()/,/^}/p' -e '/^check_min_free()/,/^}/p' -e '/^cmd_create()/,/^}/p' "$volctl")"
 LOCK=$tmp/lock
 assert_exclusive() {
 	if flock -sn "$1" true; then die "shared access during $2"; else [ $? = 1 ] || die "cannot probe $1"; fi

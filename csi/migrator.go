@@ -152,6 +152,7 @@ func (m *migrator) run(ctx context.Context) {
 	go func() {
 		for {
 			m.sweep(ctx)
+			m.c.sweepScratch(ctx)
 			time.Sleep(10 * time.Minute)
 		}
 	}()

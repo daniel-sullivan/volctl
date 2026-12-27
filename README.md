@@ -47,6 +47,42 @@ PV stay the same; replica counts are never touched. Progress is in the PVC's
 `volctl.yatabe.network/*` annotations and Events. The source copy is kept (state `migrated`,
 never served) for `volctl.yatabe.network/keep-source` (default 168h), then deleted.
 
+### Several pools for scratch volumes
+
+A class with `class: scratch` can list pools in order of preference:
+
+```yaml
+parameters:
+  class: scratch
+  pool: fast@host-a,overflow
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete
+```
+
+Each entry is a ZFS pool, or `POOL@HOST` for that pool on one host. A new volume goes to the
+first entry with a reachable host that accepts it. Where several hosts serve the entry's
+pool, the host of the pod's own node comes first, then the one with the fewest volumes. Here
+volumes lie on `host-a`; while it is down, on the `overflow` pool of the node the pod runs
+on; and on `host-a` again as soon as it answers. Existing volumes stay where they are. If no
+listed pool can take the volume, the pod stays pending and the claim is retried. A pinned claim
+(`volctl.io/create-on: POOL@HOST`, a pool of the class) still waits for its host. Classes
+with `class: persistent` take one pool only and are placed as described above.
+
+The pod's node reaches the driver through CSI topology. Start the node plugins with
+`--topology` (and `--node-name` or `NODE_NAME`), and once each `CSINode` lists the key
+`topology.volctl.csi.yatabe.network/node`, start the controller with it. In the other order the
+provisioner refuses new claims of every class on nodes without the key; turn it off in reverse.
+The node's host is its `--node-host-label`, or the node itself without that label. Volumes
+report no topology: PVs get no node affinity, and every node can still use every volume.
+Without the flag the list works, but has no preference for the pod's node.
+
+Such a claim does not wait for a host that failed to answer, so an interrupted create can leave
+an unused second volume there. Every ten minutes the controller deletes scratch volumes that no
+node ever attached and whose claim is gone or bound to another volume.
+
+Volumes are sparse: set `VOLCTL_MIN_FREE="overflow=20G"` in `/etc/volctl.conf` to refuse new
+volumes on a pool with less free space, so that they go to the next host.
+
 ## Shared pools and cluster ownership
 
 Start each agent with a stable, unique `--owner=<cluster-id>` (lowercase letters,

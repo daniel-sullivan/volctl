@@ -34,6 +34,7 @@
 # the environment picks one of them for a command (the volctl-agent sets it per operation);
 # without it, reconcile and reap run for every pool and other commands use the first.
 # VOLCTL_ENCRYPTED_POOLS="pool=environment ..." opts pools into LUKS2 encryption.
+# VOLCTL_MIN_FREE="pool=SIZE ..." refuses new volumes on a pool with less free space than SIZE.
 # VOLCTL_LISTENERS="owner=port@ipv4 ..." selects distinct NVMe/TCP listeners by owner.
 # Unlisted owners use configfs port 1 and VOLCTL_ADDR; TCP port is always 4420.
 # VOLCTL_CEPH_POOLS="pool=owner:environment ..." selects encrypted RBD for listed pools.
@@ -381,6 +382,18 @@ stamp_new() { # vol origin
 	case "$LIFECYCLE" in ttl:*) setp "$v" expires=$((t + $(ttl_secs "${LIFECYCLE#ttl:}")));; esac
 }
 
+# Volumes are sparse, so a create succeeds until the last byte is gone and the running
+# workloads fail instead. A configured minimum refuses the new volume while they still fit.
+check_min_free() {
+	local entry want have
+	for entry in ${VOLCTL_MIN_FREE:-}; do
+		[ "${entry%=*}" = "$POOL" ] || continue
+		want=$(numfmt --from=iec -- "${entry##*=}") || die "invalid VOLCTL_MIN_FREE for $POOL"
+		have=$(zprop available "$POOL") || die "cannot read free space of $POOL"
+		[ "$have" -ge "$want" ] || die "$POOL has $have bytes free, less than the minimum of $want"
+	done
+}
+
 cmd_create() {
 	SIZE=$1; shift 2>/dev/null; [ -n "$SIZE" ] || die "usage: create SIZE [opts]"
 	local REQUEST_ENV= v raw dev
@@ -393,6 +406,7 @@ cmd_create() {
 		match=$(claim_index "$NAME") || die "cannot check claim"
 		[ "${match#* }" = "$match" ] || die "claim already exists; refresh the inventory" ;;
 	esac
+	check_min_free
 	v=$(newid)
 	lock_volume "$v"
 	if [ -n "$ENVIRONMENT" ]; then

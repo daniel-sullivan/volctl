@@ -31,6 +31,8 @@ import (
 
 type fakeVol struct {
 	name, state, host, environment string
+	class                          string
+	attached                       bool // now or earlier
 	snaps                          []string
 }
 
@@ -38,6 +40,7 @@ type fakeHost struct {
 	ceph      bool                     // shared inventory, local export state
 	down      bool                     // operations fail
 	hung      bool                     // operations are never answered
+	full      bool                     // create is refused
 	loseReply bool                     // the next create runs, then the host goes down before answering
 	delay     map[string]time.Duration // agent service time by command
 	slowList  time.Duration            // how long list takes to answer
@@ -163,7 +166,7 @@ func (f *fakeStorage) run(host string, args []string) *fakeOp {
 			if args[1] == "--id" && id != args[2] || args[1] == "--claim" && v.name != args[2] {
 				continue
 			}
-			rows = append(rows, vol{ID: id, Name: v.name, State: v.state, Host: v.host, Environment: v.environment, Size: defaultSize, Backend: backend})
+			rows = append(rows, vol{ID: id, Name: v.name, State: v.state, Host: v.host, Environment: v.environment, Class: v.class, Size: defaultSize, Backend: backend})
 		}
 		b, _ := json.Marshal(rows)
 		op.output = string(b)
@@ -177,8 +180,11 @@ func (f *fakeStorage) run(host string, args []string) *fakeOp {
 				return fail("claim already exists")
 			}
 		}
+		if h.full {
+			return fail("pool has too little free space")
+		}
 		op.output = fmt.Sprintf("vol-%x", 0xa0+f.next)
-		h.vols[op.output] = &fakeVol{name: name, state: "available"}
+		h.vols[op.output] = &fakeVol{name: name, state: "available", class: args[slices.Index(args, "--class")+1]}
 		if h.loseReply {
 			h.loseReply, h.down, op.lost = false, true, true
 		}
@@ -214,12 +220,19 @@ func (f *fakeStorage) run(host string, args []string) *fakeOp {
 			return fail("wrong attachment: %v", args)
 		}
 		if args[0] == "attach" {
-			v.host, v.state = args[2], "in-use"
+			v.host, v.state, v.attached = args[2], "in-use", true
 			op.output = nqnPrefix + args[1]
 		} else {
 			v.host, v.state = "", "available"
 		}
-	case "check-environment", "check-received", "show", "delete":
+	case "show":
+		op.output = "volctl:owner\ttest"
+		if h.vols[args[1]].attached {
+			op.output += "\nvolctl:detached\t1766797200"
+		}
+	case "delete":
+		delete(h.vols, args[1])
+	case "check-environment", "check-received":
 	default:
 		return fail("unexpected command %v", args)
 	}

@@ -19,6 +19,7 @@ jobs:
       - run: sh -n host/volctl-crypto && sh host/test-volctl-crypto.sh
       - run: sh host/test-nvmet-listeners.sh
       - run: sh host/test-locks.sh
+      - run: sh host/test-min-free.sh
   go:
     runs-on: ubuntu-latest
     defaults:

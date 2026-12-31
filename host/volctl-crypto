@@ -50,7 +50,7 @@ volume_crypto_format() {
 	# Discards give the blocks a filesystem trims back to the pool. LUKS2 keeps the
 	# flag in the header, so every later open has it; only an open can write it there.
 	cryptsetup open --allow-discards --persistent --type luks2 --key-file "$key" --keyfile-size 32 "$2" "$name" >/dev/null &&
-		cryptsetup close "$name"
+		cryptsetup close "$name" >/dev/null
 }
 
 volume_crypto_open() {
@@ -71,7 +71,7 @@ volume_crypto_close() {
 	local name
 	name=$(_volume_crypto_mapper "$1") || return 1
 	[ -e "$VOLUME_CRYPTO_MAPPER/$name" ] || return 0
-	cryptsetup close "$name"
+	cryptsetup close "$name" >/dev/null
 }
 
 volume_crypto_verify() {

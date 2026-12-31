@@ -45,7 +45,7 @@ VOLUME_CRYPTO_MAPPER=$tmp/mapper
 mkdir "$VOLUME_CRYPTO_MAPPER"
 : > "$tmp/calls"
 [ "$(volume_crypto_open "$v" /dev/rbd0)" = "$VOLUME_CRYPTO_MAPPER/volctl-$v" ]
-[ "$(cat "$tmp/calls")" = "open --type luks2 --key-file $tmp/alpha.key --keyfile-size 32 /dev/rbd0 volctl-$v" ]
+[ "$(cat "$tmp/calls")" = "open --allow-discards --type luks2 --key-file $tmp/alpha.key --keyfile-size 32 /dev/rbd0 volctl-$v" ]
 : > "$tmp/calls"
 volume_crypto_close "$v"
 [ ! -s "$tmp/calls" ] # not open: nothing to close

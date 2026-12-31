@@ -139,7 +139,9 @@ The NVMe export exposes the opened LUKS mapping; transport is plaintext.
 
 Use parameters.environment and parameters.pool on the StorageClass. ZFS and
 Ceph use the shared LUKS2 provider; ZFS stores ciphertext and disables compression
-and deduplication. Requested capacity excludes the LUKS header. Existing native
+and deduplication. The mapping passes discards on, so blocks a filesystem trims return to the
+pool; whoever reads the raw disks can then tell which blocks are empty, not what the others
+hold. A mapping that is already open changes when it is next closed and opened. Requested capacity excludes the LUKS header. Existing native
 ZFS encrypted volumes are not supported.
 
 ZFS send streams carry ciphertext and the LUKS header. Migration requires the same

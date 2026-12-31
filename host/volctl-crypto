@@ -58,7 +58,7 @@ volume_crypto_open() {
 		[ "$(readlink -f "$backing")" = "$(readlink -f "$2")" ] || return 1
 	else
 		key=$(volume_crypto_key) || return 1
-		cryptsetup open --type luks2 --key-file "$key" --keyfile-size 32 "$2" "$name" >/dev/null || return 1
+		cryptsetup open --allow-discards --type luks2 --key-file "$key" --keyfile-size 32 "$2" "$name" >/dev/null || return 1
 	fi
 	printf '%s/%s\n' "$VOLUME_CRYPTO_MAPPER" "$name"
 }

@@ -7,6 +7,7 @@
 # with exactly one allowed host NQN. Every state change is appended to $VOLROOT_MNT/events.log.
 #
 #   volctl create SIZE [--class scratch|persistent] [--lifecycle L] [--name TAG] [--environment ENV]
+#                      [--volblocksize 4k|8k|16k|32k|64k|128k]   ZFS only, default 16k
 #   volctl clone IMAGE@SNAP [--size SIZE] [--class ...] [--lifecycle L] [--name TAG]
 #   volctl attach VOL HOSTNQN       allow HOSTNQN and publish VOL on the port
 #   volctl detach VOL               unpublish (drops live connections), clear host
@@ -379,7 +380,8 @@ nvmet_unlink() (
 published() { [ -L "$NVMET/ports/$PORT_ID/subsystems/$(nqn "$1")" ]; }
 
 # ---- commands -----------------------------------------------------------------------
-parse_opts() { # sets CLASS LIFECYCLE NAME SIZE FORCE JSON
+parse_opts() { # sets CLASS LIFECYCLE NAME SIZE FORCE JSON VOLBLOCKSIZE
+	VOLBLOCKSIZE=
 	while [ $# -gt 0 ]; do
 		case "$1" in
 			--class) CLASS=$2; shift;;
@@ -387,11 +389,13 @@ parse_opts() { # sets CLASS LIFECYCLE NAME SIZE FORCE JSON
 			--name) NAME=$2; shift;;
 			--environment) [ $# -ge 2 ] && [ -n "$2" ] || die "missing encryption environment"; REQUEST_ENV=$2; shift;;
 			--size) SIZE=$2; shift;;
+			--volblocksize) [ $# -ge 2 ] && [ -n "$2" ] || die "missing volblocksize"; VOLBLOCKSIZE=$2; shift;;
 			--force) FORCE=1;;
 			--json) JSON=1;;
 			*) die "unknown option $1";;
 		esac; shift
 	done
+	case "$VOLBLOCKSIZE" in ''|4k|8k|16k|32k|64k|128k) ;; *) die "volblocksize must be 4k, 8k, 16k, 32k, 64k or 128k";; esac
 	case "${CLASS:=scratch}" in scratch|persistent) ;; *) die "class must be scratch or persistent";; esac
 	if [ -z "$LIFECYCLE" ]; then
 		[ "$CLASS" = scratch ] && LIFECYCLE=delete-on-detach || LIFECYCLE=persistent
@@ -455,7 +459,7 @@ cmd_create() {
 	check_min_free
 	v=$(newid)
 	lock_volume "$v"
-	zfs create -s -V "$raw" -o volblocksize=16k -o volmode=full ${ENVIRONMENT:+-o "$P:environment=$ENVIRONMENT"} $(zfs_write_policy create) $(class_zfs_opts) "$VOLROOT/$v" || die "zfs create failed"
+	zfs create -s -V "$raw" -o volblocksize="${VOLBLOCKSIZE:-16k}" -o volmode=full ${ENVIRONMENT:+-o "$P:environment=$ENVIRONMENT"} $(zfs_write_policy create) $(class_zfs_opts) "$VOLROOT/$v" || die "zfs create failed"
 	if [ -n "$ENVIRONMENT" ]; then
 		dev=$(zvol_device "$v") && volume_crypto_format "$v" "$dev" || { zfs destroy "$VOLROOT/$v"; die "cannot format encrypted volume"; }
 	fi
@@ -468,6 +472,7 @@ cmd_clone() {
 	local src=$1 REQUEST_ENV=; shift 2>/dev/null
 	case "$src" in *@*) ;; *) die "usage: clone IMAGE@SNAP [opts]";; esac
 	parse_opts "$@"; require_environment ""; [ -z "$REQUEST_ENV" ] || die "encrypted clones are not supported"
+	[ -z "$VOLBLOCKSIZE" ] || die "a clone keeps its image's volblocksize"
 	init_root
 	[ "$(zprop "$P:owner" "$IMGROOT/${src%@*}")" = "$OWNER" ] || die "image is not owned by $OWNER"
 	zfs list -H -t snapshot "$IMGROOT/$src" >/dev/null 2>&1 || die "no such image snapshot $IMGROOT/$src"

@@ -20,6 +20,7 @@ jobs:
       - run: sh host/test-nvmet-listeners.sh
       - run: sh host/test-locks.sh
       - run: sh host/test-min-free.sh
+      - run: sh host/test-volblocksize.sh
       - run: sh host/test-reconcile.sh
   go:
     runs-on: ubuntu-latest

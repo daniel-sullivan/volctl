@@ -71,7 +71,7 @@ func (c *controller) ownHost(ctx context.Context, t *csi.TopologyRequirement) st
 	return host
 }
 
-func (c *controller) createScratch(ctx context.Context, name, param, environment string, size int64, topology *csi.TopologyRequirement) (*csi.CreateVolumeResponse, error) {
+func (c *controller) createScratch(ctx context.Context, name, param, environment, blockSize string, size int64, topology *csi.TopologyRequirement) (*csi.CreateVolumeResponse, error) {
 	places, err := c.places(param)
 	if err != nil {
 		return nil, err
@@ -161,7 +161,7 @@ func (c *controller) createScratch(ctx context.Context, name, param, environment
 			}
 			b, release := c.chooseHost(left, pools[p.pool].counts)
 			tried[b] = true
-			id, err := b.create(ctx, name, "scratch", environment, size)
+			id, err := b.create(ctx, name, "scratch", environment, blockSize, size)
 			release()
 			var failed opFailed
 			switch {
@@ -252,10 +252,17 @@ func existingVolume(v vol, name, environment string, size int64) (*csi.CreateVol
 	return &csi.CreateVolumeResponse{Volume: &csi.Volume{VolumeId: v.ID, CapacityBytes: v.Size}}, nil
 }
 
+// volblocksizes are the values of the StorageClass parameter volblocksize. It can only be
+// chosen when a ZFS volume is made; without it the host uses 16k.
+var volblocksizes = map[string]bool{"4k": true, "8k": true, "16k": true, "32k": true, "64k": true, "128k": true}
+
 // create asks b for a volume. An opFailed error is the host's own refusal.
-func (b *volctl) create(ctx context.Context, name, class, environment string, size int64) (string, error) {
+func (b *volctl) create(ctx context.Context, name, class, environment, blockSize string, size int64) (string, error) {
 	// persistent lifecycle for both classes: Kubernetes decides when a volume is deleted
 	args := environmentArgs([]string{"create", fmt.Sprint(size), "--class", class, "--lifecycle", "persistent", "--name", name}, environment)
+	if blockSize != "" { // omitted otherwise, so hosts without the option keep working
+		args = append(args, "--volblocksize", blockSize)
+	}
 	id, err := b.ops.run(ctx, b.node, b.name, args...)
 	if err == nil && !validID(id) {
 		return "", fmt.Errorf("unexpected volctl create output %q", id)

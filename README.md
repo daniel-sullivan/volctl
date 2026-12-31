@@ -47,6 +47,15 @@ PV stay the same; replica counts are never touched. Progress is in the PVC's
 `volctl.yatabe.network/*` annotations and Events. The source copy is kept (state `migrated`,
 never served) for `volctl.yatabe.network/keep-source` (default 168h), then deleted.
 
+### Block size
+
+`parameters.volblocksize` on a StorageClass (`4k` to `128k`, a power of two) sets the
+`volblocksize` of its new ZFS volumes; without it they get `16k`. It is fixed when a volume
+is made, so existing volumes keep theirs. Large blocks suit large files written in order, and
+waste less space on RAID-Z: with five disks in RAID-Z2 and 4K sectors, 16k blocks allocate
+about a third more than 128k blocks. Small writes into large blocks are slower. Ceph pools
+refuse the parameter. Upgrade the hosts' `volctl` before the driver.
+
 ### Several pools for scratch volumes
 
 A class with `class: scratch` can list pools in order of preference:

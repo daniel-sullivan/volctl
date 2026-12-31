@@ -53,6 +53,7 @@ type fakeStorage struct {
 	hosts   map[string]*fakeHost
 	ops     map[string]*fakeOp
 	creates []string // host of every create operation
+	args    []string // last create operation
 	exports []string // attach/detach requests, including failed attempts
 	next    int
 }
@@ -131,6 +132,7 @@ func (f *fakeStorage) run(host string, args []string) *fakeOp {
 	}
 	if args[0] == "create" {
 		f.creates = append(f.creates, host)
+		f.args = args
 	}
 	if h.down || h.hung {
 		return op

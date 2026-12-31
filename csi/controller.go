@@ -393,7 +393,7 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 	if size <= 0 {
 		size = defaultSize
 	}
-	size = (size + mib - 1) / mib * mib // zvol volsize must be a multiple of volblocksize (16k)
+	size = (size + mib - 1) / mib * mib // zvol volsize must be a multiple of volblocksize (at most 128k)
 	if lim := req.GetCapacityRange().GetLimitBytes(); lim > 0 && size > lim {
 		return nil, status.Errorf(codes.OutOfRange, "rounded size %d exceeds limit %d", size, lim)
 	}
@@ -412,11 +412,15 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 	if environment != "" && !environmentOK.MatchString(environment) {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid encryption environment %q", environment)
 	}
+	blockSize := req.GetParameters()["volblocksize"]
+	if blockSize != "" && !volblocksizes[blockSize] {
+		return nil, status.Errorf(codes.InvalidArgument, "volblocksize must be 4k, 8k, 16k, 32k, 64k or 128k, not %q", blockSize)
+	}
 	if strings.ContainsAny(pool, ",@") {
 		if class != "scratch" {
 			return nil, status.Error(codes.InvalidArgument, "only class scratch takes a list of pools or a host")
 		}
-		return c.createScratch(ctx, name, pool, environment, size, req.GetAccessibilityRequirements())
+		return c.createScratch(ctx, name, pool, environment, blockSize, size, req.GetAccessibilityRequirements())
 	}
 	b := c.backends[pool]
 	if b == nil {
@@ -455,7 +459,7 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 			return nil, err
 		}
 	}
-	id, err := b.create(ctx, name, class, environment, size)
+	id, err := b.create(ctx, name, class, environment, blockSize, size)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}

@@ -129,6 +129,7 @@ ceph_create() {
 	[ $# -ge 1 ] || die "usage: create SIZE [opts]"
 	shift
 	parse_opts "$@"; require_environment "$REQUEST_ENV"
+	[ -z "${VOLBLOCKSIZE:-}" ] || die "volblocksize applies to ZFS pools only"
 	size=$(numfmt --from=iec -- "$size") || die "invalid volume size"
 	case "$size" in ''|*[!0-9]*) die "invalid volume size";; esac
 	[ "$size" -gt 0 ] || die "volume size must be positive"

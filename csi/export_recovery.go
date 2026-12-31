@@ -16,6 +16,7 @@ import (
 
 var vaResource = storagev1.SchemeGroupVersion.WithResource("volumeattachments")
 var pvResource = corev1.SchemeGroupVersion.WithResource("persistentvolumes")
+var pvcResource = corev1.SchemeGroupVersion.WithResource("persistentvolumeclaims")
 var csiNodeResource = storagev1.SchemeGroupVersion.WithResource("csinodes")
 
 type exportRecovery struct{ name, uid, node, pv, volume, pool string }
@@ -72,7 +73,8 @@ func (a *agent) validateRecovery(ctx context.Context, expected exportRecovery) e
 		return err
 	}
 	r, ok := a.recoveryCandidate(va)
-	if !ok || r != expected {
+	nodeName, _, _ := unstructured.NestedString(va.Object, "spec", "nodeName")
+	if !ok || r != expected || !a.incus.guests[nodeName] {
 		return fmt.Errorf("attachment changed")
 	}
 	pv, err := a.dc.Resource(pvResource).Get(ctx, r.pv, metav1.GetOptions{})
@@ -81,10 +83,22 @@ func (a *agent) validateRecovery(ctx context.Context, expected exportRecovery) e
 	}
 	driver, _, _ := unstructured.NestedString(pv.Object, "spec", "csi", "driver")
 	id, _, _ := unstructured.NestedString(pv.Object, "spec", "csi", "volumeHandle")
-	if pv.GetDeletionTimestamp() != nil || driver != driverName || id != r.volume {
+	phase, _, _ := unstructured.NestedString(pv.Object, "status", "phase")
+	claimName, _, _ := unstructured.NestedString(pv.Object, "spec", "claimRef", "name")
+	claimNS, _, _ := unstructured.NestedString(pv.Object, "spec", "claimRef", "namespace")
+	claimUID, _, _ := unstructured.NestedString(pv.Object, "spec", "claimRef", "uid")
+	if pv.GetDeletionTimestamp() != nil || driver != driverName || id != r.volume || phase != "Bound" || claimName == "" || claimNS == "" || claimUID == "" {
 		return fmt.Errorf("PV changed")
 	}
-	nodeName, _, _ := unstructured.NestedString(va.Object, "spec", "nodeName")
+	claim, err := a.dc.Resource(pvcResource).Namespace(claimNS).Get(ctx, claimName, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	claimPV, _, _ := unstructured.NestedString(claim.Object, "spec", "volumeName")
+	claimPhase, _, _ := unstructured.NestedString(claim.Object, "status", "phase")
+	if string(claim.GetUID()) != claimUID || claimPV != r.pv || claimPhase != "Bound" {
+		return fmt.Errorf("claim changed")
+	}
 	node, err := a.dc.Resource(csiNodeResource).Get(ctx, nodeName, metav1.GetOptions{})
 	if err != nil {
 		return err

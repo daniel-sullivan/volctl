@@ -139,10 +139,17 @@ The NVMe export exposes the opened LUKS mapping; transport is plaintext.
 
 Use parameters.environment and parameters.pool on the StorageClass. ZFS and
 Ceph use the shared LUKS2 provider; ZFS stores ciphertext and disables compression
-and deduplication. The mapping passes discards on, so blocks a filesystem trims return to the
-pool; whoever reads the raw disks can then tell which blocks are empty, not what the others
-hold. A mapping that is already open changes when it is next closed and opened. Requested capacity excludes the LUKS header. Existing native
+and deduplication. Requested capacity excludes the LUKS header. Existing native
 ZFS encrypted volumes are not supported.
+
+A new volume passes discards on, so blocks a filesystem trims return to the pool; whoever
+reads the raw disks can then tell which blocks are empty, not what the others hold. The flag
+is stored in the volume's LUKS2 header. A volume made by an older release keeps its blocks
+until it is switched on once, on the host that has it open (I/O pauses for a moment; nothing
+is detached):
+
+    cryptsetup refresh --allow-discards --persistent \
+        --key-file /etc/volctl/keys/ENVIRONMENT.key --keyfile-size 32 volctl-VOLUME
 
 ZFS send streams carry ciphertext and the LUKS header. Migration requires the same
 key on both hosts; the receiving host verifies it before adoption. Backup and

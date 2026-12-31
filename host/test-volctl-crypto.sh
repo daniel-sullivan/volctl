@@ -1,6 +1,6 @@
 #!/bin/sh
 # Ceph encryption provider tests: the hook contract with a recorded cryptsetup, then real
-# LUKS2 headers on image files (needs cryptsetup and jq; no devices, root or Ceph cluster).
+# LUKS2 headers on image files (needs root, dm-crypt, cryptsetup and jq; no Ceph cluster).
 set -eu
 POOL=proof
 OWNER=proof-owner
@@ -40,12 +40,14 @@ volume_crypto_check
 cryptsetup() { printf '%s\n' "$*" >> "$tmp/calls"; printf 'noise\n'; }
 volume_crypto_format "$v" /dev/rbd0 > "$tmp/out"
 [ ! -s "$tmp/out" ]
-[ "$(cat "$tmp/calls")" = "luksFormat --batch-mode --type luks2 --offset 32768 --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file $tmp/alpha.key --keyfile-size 32 /dev/rbd0" ]
+[ "$(cat "$tmp/calls")" = "luksFormat --batch-mode --type luks2 --offset 32768 --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file $tmp/alpha.key --keyfile-size 32 /dev/rbd0
+open --allow-discards --persistent --type luks2 --key-file $tmp/alpha.key --keyfile-size 32 /dev/rbd0 volctl-$v
+close volctl-$v" ]
 VOLUME_CRYPTO_MAPPER=$tmp/mapper
 mkdir "$VOLUME_CRYPTO_MAPPER"
 : > "$tmp/calls"
 [ "$(volume_crypto_open "$v" /dev/rbd0)" = "$VOLUME_CRYPTO_MAPPER/volctl-$v" ]
-[ "$(cat "$tmp/calls")" = "open --allow-discards --type luks2 --key-file $tmp/alpha.key --keyfile-size 32 /dev/rbd0 volctl-$v" ]
+[ "$(cat "$tmp/calls")" = "open --type luks2 --key-file $tmp/alpha.key --keyfile-size 32 /dev/rbd0 volctl-$v" ]
 : > "$tmp/calls"
 volume_crypto_close "$v"
 [ ! -s "$tmp/calls" ] # not open: nothing to close
@@ -83,6 +85,8 @@ volume_crypto_format "$v" "$img"
 volume_crypto_verify "$v" "$img"
 [ "$(cryptsetup luksDump --dump-json-metadata "$img" | jq -r '.segments["0"].offset')" = 16777216 ]
 if ENVIRONMENT=beta volume_crypto_verify "$v" "$img" 2>/dev/null; then die "another environment's key opened the image"; fi
+flags() { cryptsetup luksDump --dump-json-metadata "$1" | jq -c '.config.flags // []'; }
+[ "$(flags "$img")" = '["allow-discards"]' ]
 if grep -q "$(od -An -tx1 "$tmp/alpha.key" | tr -d ' \n')" "$img"; then die "key stored in the image"; fi
 
 # A header with another layout is not a volctl image, even with the right key.
@@ -91,5 +95,21 @@ truncate -s 24M "$other"
 cryptsetup luksFormat --batch-mode --type luks2 --pbkdf pbkdf2 --pbkdf-force-iterations 1000 \
 	--key-file "$tmp/alpha.key" --keyfile-size 32 --offset 40960 "$other"
 if volume_crypto_verify "$v" "$other"; then die "foreign LUKS2 layout accepted"; fi
+
+# A volume made before discards were passed on stays that way when opened, and
+# changes while open, as the README says.
+truncate -s 24M "$tmp/old"
+cryptsetup luksFormat --batch-mode --type luks2 --pbkdf pbkdf2 --pbkdf-force-iterations 1000 \
+	--key-file "$tmp/alpha.key" --keyfile-size 32 "$tmp/old"
+VOLUME_CRYPTO_MAPPER=/dev/mapper
+old=vol-0123456789
+trap 'volume_crypto_close "$old" || :; rm -rf "$tmp"' EXIT
+dev=$(volume_crypto_open "$old" "$tmp/old")
+[ "$(flags "$tmp/old")" = '[]' ]
+if cryptsetup status "volctl-$old" | grep -q discards; then die "open switched discards on"; fi
+cryptsetup refresh --allow-discards --persistent --key-file "$tmp/alpha.key" --keyfile-size 32 "volctl-$old"
+cryptsetup status "volctl-$old" | grep -q 'flags:.*discards'
+[ -b "$dev" ] && [ "$(flags "$tmp/old")" = '["allow-discards"]' ]
+volume_crypto_close "$old"
 if volume_crypto_verify "$v" "$tmp/beta.key" 2>/dev/null; then die "non-LUKS data accepted"; fi
 echo 'volctl-crypto: ok'

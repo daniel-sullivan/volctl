@@ -268,3 +268,25 @@ ceph_attach "$v" "$host" >/dev/null
 if (ceph_reconcile_attachment "$v" old-uid "$host") >/dev/null 2>&1; then die 'stale cleanup removed replacement'; fi
 ceph_reconcile_attachment "$v" new-uid "$host"
 [ ! -f "$(ceph_generation_file "$v")" ] || die 'obsolete generation remained'
+
+# A cold recovery never retires a different or unrecorded export.
+mkdir -p "$root/conf/ceph/$POOL"
+touch "$root/conf/ceph/$POOL/ceph.conf" "$root/conf/ceph/$POOL/keyring"
+chmod 600 "$root/conf/ceph/$POOL/keyring"
+CONF_DIR=$root/conf
+CEPH_CONF=$CONF_DIR/ceph/$POOL
+NVMET=$root/nvmet
+lock_shared() { :; }
+ceph_mapped() { printf '%s\n' "${mapped:-}"; }
+_volume_crypto_mapper() { echo no-such-test-mapper; }
+check_attachment() { ATTACHMENT_UID=new-uid; ATTACHMENT_NAME=va-test; }
+ATTACHMENT_UID=new-uid
+ATTACHMENT_NAME=va-test
+mapped=
+ceph_dispatch recover-attach "$v" "$host" new-uid va-test >/dev/null
+[ "$(cat "$(ceph_generation_file "$v")")" = "new-uid $host va-test" ] || die 'cold recovery did not record generation'
+ceph_dispatch recover-attach "$v" "$host" new-uid va-test >/dev/null
+if (ceph_dispatch recover-attach "$v" "$host" old-uid va-test) >/dev/null 2>&1; then die 'recovery replaced another generation'; fi
+rm "$(ceph_generation_file "$v")"
+mkdir -p "$NVMET/subsystems/$(nqn "$v")"
+if (ceph_dispatch recover-attach "$v" "$host" new-uid va-test) >/dev/null 2>&1; then die 'recovery accepted an unrecorded export'; fi

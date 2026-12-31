@@ -370,6 +370,22 @@ environment's key and prints a new volume ID; it never writes into an existing
 volume. Select the pool and matching owner through `VOLCTL_SELECT` and
 `VOLCTL_OWNER` when running these host commands directly.
 
+An attached Ceph volume has an exclusive krbd mapping. A separate `rbd snap
+create` or `volctl snapshot` cannot obtain its lock and may fail with `EROFS`;
+`volctl backup` needs a snapshot that already exists. To take a consistent copy
+while an application remains online, use that application's supported backup
+or replication mechanism, such as a database's native online backup, and follow
+its restore instructions. A filesystem copy by itself does not make a running
+database consistent.
+
+For a storage-level copy, stop or quiesce the application and flush its writes,
+then cleanly unmount and detach the volume through the normal CSI lifecycle.
+Once the attachment and krbd mapping have been released, create an RBD snapshot
+and stream it with `volctl backup`; resume the workload through its normal
+attachment. Application-specific recovery may still be needed for a
+crash-consistent snapshot. Do not remove the RBD lock or force a detach from a
+live writer to make a snapshot: that breaks the single-writer fence.
+
 ## Releases
 
 Each `v*` tag publishes a GitHub release with the host files as assets:

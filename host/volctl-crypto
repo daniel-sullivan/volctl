@@ -7,7 +7,7 @@
 #
 #   volume_crypto_check              the environment key is present and root-only
 #   volume_crypto_raw_size BYTES     backing bytes holding BYTES of plaintext
-#   volume_crypto_format VOL DEV     write a new LUKS2 header to DEV
+#   volume_crypto_format VOL DEV     write a new LUKS2 header that passes discards on to DEV
 #   volume_crypto_open VOL DEV       open DEV; print the plaintext device
 #   volume_crypto_close VOL          close VOL's plaintext device if it is open
 #   volume_crypto_verify VOL DEV     DEV has volctl's LUKS2 layout and opens with the key
@@ -38,15 +38,19 @@ volume_crypto_raw_size() {
 }
 
 volume_crypto_format() {
-	local key
-	_volume_crypto_mapper "$1" >/dev/null && [ -n "$2" ] || return 1
+	local key name
+	name=$(_volume_crypto_mapper "$1") && [ -n "$2" ] || return 1
 	key=$(volume_crypto_key) || return 1
 	# The key is 256 random bits, so key stretching adds nothing. Argon2id's default
 	# second and up to 1 GiB per open would run for every volume while reconcile
 	# holds the host lock; PBKDF2 at its minimum keeps opens immediate.
 	cryptsetup luksFormat --batch-mode --type luks2 --offset "$((VOLUME_CRYPTO_OFFSET / 512))" \
 		--pbkdf pbkdf2 --pbkdf-force-iterations 1000 \
-		--key-file "$key" --keyfile-size 32 "$2" >/dev/null
+		--key-file "$key" --keyfile-size 32 "$2" >/dev/null || return 1
+	# Discards give the blocks a filesystem trims back to the pool. LUKS2 keeps the
+	# flag in the header, so every later open has it; only an open can write it there.
+	cryptsetup open --allow-discards --persistent --type luks2 --key-file "$key" --keyfile-size 32 "$2" "$name" >/dev/null &&
+		cryptsetup close "$name" >/dev/null
 }
 
 volume_crypto_open() {
@@ -67,7 +71,7 @@ volume_crypto_close() {
 	local name
 	name=$(_volume_crypto_mapper "$1") || return 1
 	[ -e "$VOLUME_CRYPTO_MAPPER/$name" ] || return 0
-	cryptsetup close "$name"
+	cryptsetup close "$name" >/dev/null
 }
 
 volume_crypto_verify() {

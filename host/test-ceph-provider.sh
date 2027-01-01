@@ -273,6 +273,10 @@ ceph_reconcile_attachment "$v" new-uid "$host"
 mkdir -p "$root/conf/ceph/$POOL"
 touch "$root/conf/ceph/$POOL/ceph.conf" "$root/conf/ceph/$POOL/keyring"
 chmod 600 "$root/conf/ceph/$POOL/keyring"
+# The runtime insists on a root-owned keyring; this test also runs unprivileged.
+stat() {
+	case "$*" in "-c %u:%a $CEPH_CONF/keyring") echo 0:600 ;; *) command stat "$@" ;; esac
+}
 CONF_DIR=$root/conf
 CEPH_CONF=$CONF_DIR/ceph/$POOL
 NVMET=$root/nvmet

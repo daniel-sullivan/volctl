@@ -883,7 +883,7 @@ cmd=$1; shift 2>/dev/null
 # flock, before either backend mutates the export. EOF aborts the command.
 guarded=
 case "$cmd" in
-	csi-attach|csi-detach|csi-reconcile-attachment|csi-retire-legacy) guarded=yes; cmd=${cmd#csi-} ;;
+	csi-attach|csi-detach|csi-recover-attach|csi-reconcile-attachment|csi-retire-legacy) guarded=yes; cmd=${cmd#csi-} ;;
 esac
 check_attachment() {
 	[ -n "$guarded" ] || return 0
@@ -950,6 +950,11 @@ if [ -n "$CEPH_SCOPE" ] && [ "$cmd" != reconcile ]; then
 	. "$CEPH_LIB"
 	ceph_dispatch "$cmd" "$@"
 	exit $?
+fi
+# A recovery request is meaningful only for a shared Ceph pool.
+if [ "$cmd" = recover-attach ]; then
+	check_attachment
+	exit 0
 fi
 case "$cmd" in
 	list|images|show|events|send|backup|snaps|check-environment) ;;   # read-only: no lock

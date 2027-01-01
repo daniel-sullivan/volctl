@@ -108,7 +108,7 @@ func (a *agent) reconcileCephAttachments(ctx context.Context) error {
 	if a.incus != nil {
 		legacyErr = a.reconcileLegacy(ctx)
 	}
-	return errors.Join(legacyErr, a.reconcileRecords(ctx))
+	return errors.Join(legacyErr, a.reconcileRecords(ctx), a.recoverCephExports(ctx))
 }
 func (a *agent) reconcileRecords(ctx context.Context) error {
 	dir := a.attachmentDir

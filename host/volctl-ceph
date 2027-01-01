@@ -373,6 +373,21 @@ ceph_dispatch() {
 		create|list) lock_shared ;;
 		*) lock_shared; lock_volume "$1" ;;
 	esac
+	# Recovery never replaces a record or an unrecorded existing export.
+	if [ "$command" = recover-attach ]; then
+		[ -n "$guarded" ] && ceph_valid_vol "$1" || die "invalid recovery request"
+		local record
+		record=$(ceph_generation_file "$1")
+		if [ -e "$record" ]; then
+			[ "$(cat "$record")" = "$3 $2 $4" ] || die "generation changed"
+		elif [ -d "$NVMET/subsystems/$(nqn "$1")" ]; then
+			die "unrecorded export exists"
+		else
+			mapped=$(ceph_mapped "$1") || die "cannot inspect mapping"
+			[ -z "$mapped" ] || die "unrecorded mapping exists"
+			[ ! -e "/dev/mapper/$(_volume_crypto_mapper "$1")" ] || die "unrecorded mapper exists"
+		fi
+	fi
 	# Confirm the record before the agent is allowed to unmount under flock.
 	if [ "$command" = reconcile-attachment ]; then
 		ceph_valid_vol "$1" || die "invalid volume"
@@ -388,6 +403,16 @@ ceph_dispatch() {
 			case "$(printf '%s' "$CEPH_META" | jq -r '.name')" in pvc-*) ;; *) return 0;; esac
 			ceph_retire_generation "$v" || die "legacy volume $1 still busy";;
 		reconcile-attachment) ceph_reconcile_attachment "$@";;
+		recover-attach)
+			[ "$ATTACHMENT_UID $ATTACHMENT_NAME" = "$3 $4" ] || die "generation changed"
+			if [ -e "$record" ] && published "$1"; then return 0; fi
+			ceph_need_vol "$1"
+			if [ ! -e "$record" ]; then
+				mkdir -p "${record%/*}" || die "cannot create attachment state directory"
+				printf '%s %s %s\n' "$3" "$2" "$4" >"${record%/*}/.$1.tmp" &&
+					mv -f "${record%/*}/.$1.tmp" "$record" || die "cannot record attachment generation"
+			fi
+			ceph_attach "$1" "$2";;
 		check-environment) require_environment "$1"; volume_crypto_check;;
 		show) ceph_need_vol "$1"; printf '%s\n' "$CEPH_META" | jq .;;
 		snapshot) ceph_snapshot "$1" "$2" create;;

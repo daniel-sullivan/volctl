@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -41,6 +42,26 @@ func (a *agent) lockVolume(id string) (func(), error) {
 		return nil, err
 	}
 	return func() { volume.Close(); gate.Close() }, nil
+}
+
+// Concurrent list --id calls briefly hold the exclusive volume lock.
+// Retry both locks together so a waiting stage releases the maintenance gate.
+func (a *agent) lockForStage(ctx context.Context, id string) (func(), error) {
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		release, err := a.lockVolume(id)
+		if !errors.Is(err, syscall.EWOULDBLOCK) || !time.Now().Before(deadline) {
+			return release, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
 }
 
 func tryLock(path string, mode int) (*os.File, error) {

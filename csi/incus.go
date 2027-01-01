@@ -378,7 +378,7 @@ func (s *incusService) attach(ctx context.Context, r incusRequest) (retErr error
 	}
 	defer s.mu.lock(r.Volume)()
 	if b.ceph {
-		release, err := s.agent.lockVolume(r.Volume)
+		release, err := s.agent.lockForStage(ctx, r.Volume)
 		if err != nil {
 			return err
 		}
